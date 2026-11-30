@@ -1,0 +1,154 @@
+# vinco
+
+A Windows 11 desktop utility (Rust + Tauri 2 + React/TypeScript) that monitors system resources, helps you close applications you don't need, and cleans Windows junk files **without ever touching installed games, saves, launchers, anti-cheat software, personal files or essential Windows components.**
+
+> Guiding principle: performance optimization must never come at the cost of data loss, broken games or an unstable Windows installation.
+
+---
+
+## Features
+
+| Area                       | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Dashboard**              | Live RAM / CPU / disk usage with history charts, process counts (total, background, applications, protected), junk summary, startup count, game-protection and optimization status.                                                                                                                                                                                                                                                                                                                                  |
+| **RAM Optimizer**          | Groups processes by application, suggests _eligible_ memory-heavy user/background apps per profile, closes them **gracefully** (`WM_CLOSE`) after confirmation and shows before/after memory. Windowless background apps are only ended with an additional explicit tick. No working-set trimming or standby-list purging.                                                                                                                                                                                           |
+| **Process Manager**        | Every process with PID, memory, CPU, publisher, path, hosted services and a 7-way classification (Windows System, Security, User Application, Gaming Application, Gaming Service, Background Application, Unknown). Close selected (graceful first, separate confirmation to end), permanent exclusions, read-only services view.                                                                                                                                                                                    |
+| **Game Protection Center** | Detects games from Steam (`libraryfolders.vdf` + `appmanifest_*.acf`), Epic (`*.item` manifests), Xbox / Microsoft Store / Game Pass (`.GamingRoot`, `XboxGames`), GOG, EA, Ubisoft Connect, Rockstar (registry), Battle.net / EA / Riot / others (uninstall entries), Riot Client (`product_settings.yaml`) and common game folders. Shows launcher, folder, size, anti-cheat, services and processes. All games are **protected by default**; changing that requires explicit approval. Manual games can be added. |
+| **Junk Cleaner**           | Scan-only first. Scans user/Windows temp, crash dumps, Windows Error Reporting, thumbnail cache, old CBS/DISM logs, WinINet cache, Store-app `TempState`, browser caches (optional), Recycle Bin, Delivery Optimization (via Windows' own cmdlet) and component-store cleanup (via DISM). Every item is GREEN / YELLOW / RED with a reason. Select all safe, per-group or per-file selection, clean selected, cancel. Files go to the **Recycle Bin by default**.                                                    |
+| **Startup Manager**        | Lists HKCU/HKLM `Run` (64- and 32-bit) and both Startup folders. Enable/disable uses Task Manager's reversible `StartupApproved` flag — entries are never deleted. Security/driver/anti-cheat entries are locked. The app's own "Launch when Windows starts" toggle registers/removes only its own HKCU `Run` value.                                                                                                                                                                                                 |
+| **Optimization Profiles**  | Balanced, Gaming, Performance, Custom. Profiles change _this app's_ behaviour (suggestion thresholds, pre-selection, quiet mode, pausing scans while gaming). They never disable Windows services, security, updates or drivers.                                                                                                                                                                                                                                                                                     |
+| **Activity Logs**          | Every scan, cleanup, process action, exclusion, game detection/protection change, startup change and setting change, with time, action, target, result and errors. Paths are redacted (`%USERPROFILE%`); file contents are never logged.                                                                                                                                                                                                                                                                             |
+| **Settings**               | Launch on startup, start minimized, tray behaviour, auto-scan, automatic cleanup (off by default, GREEN-only), theme (system/light/dark), refresh interval, Recycle Bin mode, browser caches, notifications, protected apps, excluded folders, protected-location viewer, privileges, restore defaults.                                                                                                                                                                                                              |
+
+---
+
+## Safety architecture
+
+All system operations live in Rust. The UI can only call typed commands, and every destructive command requires an explicit `confirmed: true` that the UI sends only after a confirmation dialog.
+
+**Protected directory registry** (`safety_manager.rs`)
+
+- _Hard_ rules that can never be overridden: every known game folder (protected or not), launcher folders and libraries, `Saved Games`, `AppData\LocalLow`, GPU shader caches, Documents/Desktop/Downloads/Pictures/Videos/Music/OneDrive, security-software folders, `System32`, `SysWOW64`, `WinSxS`, drivers, `SoftwareDistribution` (Windows Update), credentials and browser cookie stores, user-excluded folders.
+- _Soft_ rules cover broad roots (`C:\Windows`, Program Files, ProgramData, AppData). They are lifted **only** for the exact built-in junk locations (e.g. `C:\Windows\Temp`, `%TEMP%`, the specific browser cache sub-folders).
+- Any path containing a game-related folder name (`Saves`, `steamapps`, `XboxGames`, `mods`, `shadercache`, `EasyAntiCheat`, …) and any sensitive file (`*.sav`, `*.vdf`, `*.acf`, `*.pak`, `Login Data`, `Cookies`, `key4.db`, …) is RED.
+
+**Deletion pipeline** (`junk_cleaner.rs`) — the UI sends only candidate **IDs** from the last scan, never paths. Right before each deletion:
+
+1. RED is never deleted; YELLOW requires approval; admin-only items are skipped when not elevated.
+2. The file must be unchanged since the scan (size + modification time).
+3. It must be inside its junk location both lexically **and after canonicalization** — so a junction inside `%TEMP%` cannot redirect a deletion into a game folder — and must not match any protection rule (rebuilt from the current game database right before cleaning).
+4. Links, reparse points, system files and cloud (OneDrive) placeholders are never touched.
+5. Files in use are skipped (a `DELETE`-access sharing check, which neither reads nor modifies the file).
+6. Files are moved to the Recycle Bin (recoverable) unless you turn that off; failed recycling never falls back to permanent deletion.
+
+**Protected process registry** — Windows core processes, security products, drivers' helpers, anti-cheat, gaming services, launchers, processes in session 0, processes hosting Windows services, processes whose path cannot be read, this app itself, games marked as protected, and user exclusions. Closing re-verifies PID _and_ start time (PID-reuse protection).
+
+**Protected service registry** — services are **read-only** in this app: it contains no code that stops, disables or reconfigures services.
+
+**Game detection runs before any optimization or cleanup** (startup, and again lazily before every scan/clean/close if not yet done in this session).
+
+**Least privilege** — the app runs as a standard user (`asInvoker`). "Restart as administrator" (UAC) is offered only for Windows-wide locations and all-users startup entries.
+
+---
+
+## Project structure
+
+```
+├── src/                          React + TypeScript + Tailwind UI
+│   ├── App.tsx, main.tsx, index.css
+│   ├── components/               Sidebar, UI primitives, charts, toasts
+│   ├── lib/                      typed API, types, hooks, formatting, app context
+│   └── pages/                    Dashboard, RamOptimizer, ProcessManager, JunkCleaner,
+│                                 GameProtection, StartupManager, Profiles, ActivityLogs, Settings
+└── src-tauri/                    Rust backend
+    ├── Cargo.toml, tauri.conf.json, capabilities/, icons/
+    ├── src/
+    │   ├── lib.rs                app setup, tray, startup tasks
+    │   ├── commands.rs           Tauri commands (the only UI ↔ system interface)
+    │   ├── state.rs              shared state, cached safety manager
+    │   ├── system_monitor.rs     RAM/CPU/disk/process statistics
+    │   ├── process_manager.rs    enumeration, classification, graceful close
+    │   ├── ram_optimizer.rs      analysis + suggestions + before/after report
+    │   ├── service_manager.rs    read-only service enumeration
+    │   ├── game_detector.rs      launcher parsers (VDF, Epic, Riot, Xbox, registry)
+    │   ├── game_protection.rs    game exclusion database (games.json)
+    │   ├── junk_scanner.rs       scan + GREEN/YELLOW/RED classification
+    │   ├── junk_cleaner.rs       re-validated, cancellable cleanup
+    │   ├── startup_manager.rs    Run keys, Startup folders, StartupApproved, self-registration
+    │   ├── optimization_engine.rs profiles
+    │   ├── safety_manager.rs     protected directories / processes / services
+    │   ├── settings.rs           settings.json (atomic writes, corrupt-file recovery)
+    │   ├── activity_logger.rs    activity.jsonl (redacted)
+    │   ├── known_lists.rs        built-in protection lists
+    │   ├── paths.rs, winutil.rs, error.rs
+    ├── tests/                    integration tests (mock launchers, junctions, dummy processes, registry)
+    └── examples/diagnose.rs      read-only diagnostics of the current machine
+```
+
+---
+
+## Using the prebuilt application
+
+The release build produces:
+
+- `src-tauri/target/release/vinco.exe` — standalone executable
+- `src-tauri/target/release/bundle/nsis/vinco_1.0.0_x64-setup.exe` — per-user installer (no admin needed)
+
+Neither Rust nor Node.js is needed on the target PC. The UI uses Microsoft Edge WebView2, which ships with Windows 11 (the installer downloads it if missing).
+
+Data locations:
+
+- Settings and game database: `%APPDATA%\vinco\`
+- Activity and diagnostic logs: `%LOCALAPPDATA%\vinco\logs\`
+
+The executable is not code-signed, so Windows SmartScreen may show "Windows protected your PC" on first run → _More info_ → _Run anyway_.
+
+---
+
+## Building from source
+
+### Prerequisites (Windows 11 x64)
+
+1. **Rust** (stable, MSVC toolchain): <https://rustup.rs>
+2. **Visual Studio 2022 Build Tools** with _Desktop development with C++_ (MSVC + Windows 11 SDK):
+   `winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`
+3. **Node.js** 20+ (LTS recommended)
+
+### Commands
+
+```powershell
+npm install                 # frontend dependencies + Tauri CLI
+npm run tauri dev           # run in development mode (hot reload)
+npm run test:rust           # all Rust unit + integration tests
+npm run typecheck           # TypeScript type check
+npm run release             # = tauri build: optimized exe + NSIS installer
+cargo run --manifest-path src-tauri/Cargo.toml --example diagnose   # read-only diagnostics
+```
+
+Release profile: `lto = true`, `codegen-units = 1`, `opt-level = "s"`, `strip = true`.
+
+---
+
+## Tests
+
+`cargo test` runs **60 tests** (41 unit + 19 integration). Integration tests use real Windows behaviour in temporary folders:
+
+- **Game detection** — mock Steam libraries and manifests, Epic manifests, Riot metadata, Xbox `.GamingRoot`, common folders; plus a read-only scan of the real machine.
+- **Cleanup safety** — a fake temp folder containing ordinary junk, a recently modified file, a `Saves` folder, `.sav`, `Cookies` and `.acf` files, a file held open by another handle and an NTFS **junction pointing into a protected game folder**. A cleanup of _everything_ is requested; the test asserts only the three genuine junk files are removed and every game file survives. Forged candidates pointing into the game folder (directly, via a widened root, and via a junction) are refused. Changed-since-scan, unapproved YELLOW, wrong scan ID, cancellation and Recycle-Bin mode are covered.
+- **Process safety** — copies of `PING.EXE` run as dummy processes: one inside a protected game folder cannot be closed even with force; another is refused on PID-reuse mismatch, left running in graceful mode (no window) and ended only with force. Real critical processes (csrss, lsass, svchost, explorer, …) are checked to be refused (nothing is ever closed).
+- **Startup registration** — registers/unregisters against a throwaway `HKCU\Software\vincoTests\<pid>` key and asserts other values are untouched.
+- **Configuration persistence** — settings round-trip, sanitization, corrupt-file recovery; game database protection overrides persist.
+
+---
+
+## Known limitations
+
+- **Startup impact** is shown as "Not measured": Windows does not expose Task Manager's startup-impact data through a public API.
+- **Publisher** comes from the executable's version resource (CompanyName). Authenticode signatures are not verified.
+- **Services are view-only by design**; the app never stops or disables services.
+- **Battle.net and EA** games are found via registry and uninstall entries (Battle.net's `product.db` is not parsed). **Xbox** game names are the folder names. Games installed in unusual folders without registry entries can be added manually.
+- **Sizes** are known up front for Steam and Epic games; for others use "Calculate".
+- Windows-wide locations (Windows Temp, Minidump, system WER, old CBS/DISM logs), **Delivery Optimization** cleanup and **component-store cleanup (DISM)** require "Restart as administrator". Their size is shown when readable; DISM's reclaimable size is determined by Windows and the operation can take several minutes.
+- Emptying the Recycle Bin, Delivery Optimization and DISM cleanup cannot be undone (the UI warns). File cleanups are recoverable through the Recycle Bin while that option is on.
+- "Not responding" process state is not detected; status shows _Running_.
+- The executable is not code-signed.

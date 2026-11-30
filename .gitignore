@@ -1,0 +1,12 @@
+# node_modules
+node_modules/
+
+# build
+dist/
+
+# build reease
+src-tauri/target/
+src-tauri/gen/
+
+# log files
+*.log
