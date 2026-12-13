@@ -118,6 +118,13 @@ pub const GAMING_SERVICE_KEYWORDS: &[&str] = &[
     "epic online", "faceit", "punkbuster",
 ];
 
+/// Game publishers and studios whose registry keys are left alone.
+pub const GAME_PUBLISHER_KEYWORDS: &[&str] = &[
+    "activision", "cd projekt", "bethesda", "valve", "square enix", "bandai namco", "capcom", "sega", "konami",
+    "2k games", "take-two", "fromsoftware", "bioware", "mojang", "larian", "gearbox", "wargaming", "gaijin",
+    "hoyoverse", "cognosphere", "krafton", "bungie", "respawn", "codemasters", "thq", "warner bros", "paradox interactive",
+];
+
 /// Windows service names that belong to security software (never touched).
 pub const SECURITY_SERVICES: &[&str] = &[
     "windefend", "wdnissvc", "wdboot", "wdfilter", "wdnisdrv", "sense", "securityhealthservice",

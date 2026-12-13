@@ -11,6 +11,9 @@
 //!    not a system file, not sensitive) using the *current* game database;
 //! 4. it must not be in use by another process.
 //!
+//! Empty folders go through [`crate::empty_folders::remove`] instead, which can
+//! only remove folders that hold nothing.
+//!
 //! By default files are moved to the Recycle Bin so the cleanup can be undone.
 
 use std::collections::{BTreeSet, HashMap};
@@ -20,6 +23,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::empty_folders;
 use crate::junk_scanner::{Candidate, CandidateKind, ScanResult, Safety};
 use crate::paths;
 use crate::safety_manager::{is_reparse_point, SafetyManager};
@@ -66,6 +70,8 @@ pub struct CleanupReport {
     pub scan_id: u64,
     pub requested: usize,
     pub deleted_count: usize,
+    /// How many of the deleted items were empty folders (never recycled).
+    pub folders_removed: usize,
     pub deleted_bytes: u64,
     pub skipped_count: usize,
     pub failed_count: usize,
@@ -91,8 +97,8 @@ impl CleanupReport {
     }
 }
 
-/// Pre-deletion checks for one file candidate. Returns the reason to skip.
-pub fn precheck(c: &Candidate, req: &CleanRequest, opts: &CleanOptions, safety: &SafetyManager) -> Result<(), String> {
+/// Checks that apply to files and folders alike.
+fn check_approval(c: &Candidate, req: &CleanRequest, opts: &CleanOptions) -> Result<(), String> {
     match c.safety {
         Safety::Red => return Err("RED items are never deleted".into()),
         Safety::Yellow if !req.approve_yellow => return Err("Optional (YELLOW) item not approved".into()),
@@ -101,6 +107,12 @@ pub fn precheck(c: &Candidate, req: &CleanRequest, opts: &CleanOptions, safety: 
     if c.requires_admin && !opts.elevated {
         return Err("Requires administrator — restart the app as administrator to clean this".into());
     }
+    Ok(())
+}
+
+/// Pre-deletion checks for one file candidate. Returns the reason to skip.
+pub fn precheck(c: &Candidate, req: &CleanRequest, opts: &CleanOptions, safety: &SafetyManager) -> Result<(), String> {
+    check_approval(c, req, opts)?;
     if c.kind != CandidateKind::File {
         return Err("Not a file".into());
     }
@@ -270,7 +282,8 @@ pub fn clean(
             progress(CleanProgress { processed: i, total, deleted: report.deleted_count, bytes: report.deleted_bytes, current: c.location_label.clone() });
         }
         match c.kind {
-            CandidateKind::RecycleBin => continue,
+            // Folders come last: files inside their parents are gone by then.
+            CandidateKind::RecycleBin | CandidateKind::EmptyFolder => continue,
             CandidateKind::DeliveryOptimization | CandidateKind::ComponentCleanup => {
                 run_special(c, req, &opts, &mut report);
                 continue;
@@ -304,6 +317,19 @@ pub fn clean(
         }
     }
     flush(&mut batch, &mut report, &mut touched_dirs);
+    for c in selected.iter().filter(|c| c.kind == CandidateKind::EmptyFolder) {
+        if report.cancelled || cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            break;
+        }
+        match check_approval(c, req, &opts).and_then(|_| empty_folders::remove(&c.path, &c.root, c.modified, safety)) {
+            Ok(()) => {
+                report.deleted_count += 1;
+                report.folders_removed += 1;
+            }
+            Err(why) => report.skip(c, why),
+        }
+    }
     if !report.cancelled {
         remove_empty_dirs(&touched_dirs, safety);
     }

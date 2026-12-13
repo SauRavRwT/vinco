@@ -9,6 +9,7 @@ use std::time::Duration;
 use vinco_lib::junk_scanner::{self, ScanOptions};
 use vinco_lib::paths::{redact, KnownDirs};
 use vinco_lib::safety_manager::{SafetyConfig, SafetyManager};
+use vinco_lib::registry_cleaner::{self, Roots};
 use vinco_lib::{game_detector, startup_manager, system_monitor};
 
 fn main() {
@@ -47,7 +48,7 @@ fn main() {
 
     let mut mon = system_monitor::Monitor::new();
     std::thread::sleep(Duration::from_millis(300));
-    let stats = mon.stats(&safety);
+    let stats = mon.stats(&safety, Duration::ZERO);
     println!("== System ==");
     println!("  RAM {:.1}% of {} MB | CPU {:.1}% | {} processes", stats.memory.percent, stats.memory.total >> 20, stats.cpu_percent, stats.processes.total);
     let procs = mon.processes(&safety, Duration::ZERO);
@@ -62,6 +63,15 @@ fn main() {
     for (c, (n, prot)) in by_cat {
         println!("  {c:<24} {n:>4} ({prot} protected)");
     }
+    let reg = registry_cleaner::scan(1, &Roots::system(), &safety, vinco_lib::winutil::is_elevated());
+    println!("== Registry scan: {} entries in {} ms ({} safe, {} optional, {} protected entries skipped) ==", reg.total, reg.duration_ms, reg.safe, reg.optional, reg.protected_skipped);
+    for g in &reg.groups {
+        println!("  {} ({})", g.label, g.findings.len());
+        for f in g.findings.iter().take(12) {
+            println!("    {:?}{} {} | {} {} | {} | {}", f.safety, if f.requires_admin { " [admin]" } else { "" }, f.title, f.location, f.value_name.as_deref().unwrap_or(""), f.data, f.reason);
+        }
+    }
+
     let st = startup_manager::list_entries();
     println!("== Startup entries: {} ({} enabled, {} protected) ==", st.len(), st.iter().filter(|e| e.enabled).count(), st.iter().filter(|e| !e.eligible).count());
 }

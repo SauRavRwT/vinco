@@ -17,6 +17,10 @@ import type {
   ProfilesResponse,
   ProtectedPath,
   RamAnalysis,
+  RegBackup,
+  RegCleanReport,
+  RegRestoreReport,
+  RegScan,
   Safety,
   ScanSummary,
   SelfStartupStatus,
@@ -58,6 +62,17 @@ export const api = {
   cleanJunk: (scanId: number, ids: number[], approveYellow: boolean) =>
     invoke<CleanupReport>("clean_junk", { request: { scanId, ids, approveYellow }, confirmed: true }),
   cancel: () => invoke<void>("cancel_operation"),
+
+  scanRegistry: () => invoke<RegScan>("scan_registry"),
+  registryScan: () => invoke<RegScan | null>("get_registry_scan"),
+  cleanRegistry: (scanId: number, ids: number[], approveYellow: boolean) =>
+    invoke<RegCleanReport>("clean_registry", { request: { scanId, ids, approveYellow }, confirmed: true }),
+  registryBackups: () => invoke<RegBackup[]>("get_registry_backups"),
+  restoreRegistryBackup: (id: string) => invoke<RegRestoreReport>("restore_registry_backup", { id, confirmed: true }),
+
+  accentPalette: () => invoke<string[]>("get_accent_palette"),
+  windowAppearance: (dark: boolean | null, backdrop: boolean) => invoke<void>("set_window_appearance", { dark, backdrop }),
+  uiReady: () => invoke<void>("ui_ready"),
 
   startupEntries: () => invoke<StartupEntry[]>("get_startup_entries"),
   setStartupEntry: (id: string, enabled: boolean) => invoke<StartupEntry>("set_startup_entry", { id, enabled }),

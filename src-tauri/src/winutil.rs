@@ -9,7 +9,7 @@ use std::time::Duration;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject,
@@ -77,6 +77,24 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     } else {
         Err("Elevation was cancelled or is not available".into())
     }
+}
+
+/// Whether a drive ("C:") is a connected, readable fixed drive.
+pub fn is_fixed_drive(drive: &str) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    let root = format!("{drive}\\");
+    let w = wide_str(&root);
+    unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) == DRIVE_FIXED && Path::new(&root).exists() }
+}
+
+/// The user's Windows accent colour with its lighter and darker shades, from
+/// lightest to darkest, as `#rrggbb`. This is the palette Windows itself uses.
+pub fn accent_palette() -> Option<Vec<String>> {
+    let k = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent")
+        .ok()?;
+    let v = k.get_raw_value("AccentPalette").ok()?;
+    (v.bytes.len() >= 28).then(|| v.bytes.chunks_exact(4).take(7).map(|c| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])).collect())
 }
 
 pub fn session_id(pid: u32) -> Option<u32> {

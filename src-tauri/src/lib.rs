@@ -1,7 +1,8 @@
-﻿//! vinco & Game-Safe Cleaner — application library.
+//! vinco & Game-Safe Cleaner — application library.
 
 pub mod activity_logger;
 pub mod commands;
+pub mod empty_folders;
 pub mod error;
 pub mod game_detector;
 pub mod game_protection;
@@ -12,6 +13,7 @@ pub mod optimization_engine;
 pub mod paths;
 pub mod process_manager;
 pub mod ram_optimizer;
+pub mod registry_cleaner;
 pub mod safety_manager;
 pub mod service_manager;
 pub mod settings;
@@ -20,11 +22,13 @@ pub mod state;
 pub mod system_monitor;
 pub mod winutil;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 
 use crate::activity_logger::LogCategory;
 use crate::junk_cleaner::CleanRequest;
@@ -43,23 +47,94 @@ fn init_tracing(paths: &AppPaths) {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(writer).with_ansi(false).try_init();
 }
 
+/// How long a window closed to the tray keeps its UI loaded. Reopening within
+/// this time is instant; afterwards the WebView processes are released.
+const UNLOAD_AFTER: Duration = Duration::from_secs(120);
+
+/// The window is shown by the UI itself once it is drawn. If that message never
+/// arrives the window must still appear.
+const SHOW_FALLBACK: Duration = Duration::from_secs(4);
+
+static OPENING: AtomicBool = AtomicBool::new(false);
+/// Bumped whenever the window is shown or hidden, so a pending unload can tell
+/// that it is out of date.
+static VISIBILITY: AtomicU64 = AtomicU64::new(0);
+
 fn show_main(app: &tauri::AppHandle) {
+    let ticket = VISIBILITY.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        return;
     }
+    if OPENING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Creating a WebView from an event handler deadlocks on Windows.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = open_main(&app, ticket) {
+            tracing::error!("could not open the window: {e}");
+        }
+        OPENING.store(false, Ordering::SeqCst);
+    });
 }
 
-/// Startup tasks: detect games first (always), then the optional launch scan
-/// and the optional GREEN-only automatic cleanup.
-fn startup_tasks(app: tauri::AppHandle, st: Arc<AppState>) {
+fn open_main(app: &tauri::AppHandle, ticket: u64) -> tauri::Result<()> {
+    let st = app.state::<Arc<AppState>>().inner().clone();
+    let config = app.config().app.windows.first().cloned().unwrap_or_default();
+    let mut builder = WebviewWindowBuilder::from_config(app, &config)?;
+    if let Some(root) = AppPaths::custom_root() {
+        builder = builder.data_directory(root.join("webview"));
+    }
+    let window = builder.build()?;
     std::thread::spawn(move || {
-        st.detect_games();
-        let s = st.settings();
-        if !s.auto_scan_on_launch {
+        std::thread::sleep(SHOW_FALLBACK);
+        // Not when the user already closed it to the tray again.
+        if VISIBILITY.load(Ordering::SeqCst) == ticket && !window.is_visible().unwrap_or(true) {
+            let _ = window.show();
+        }
+    });
+    // Games must be known before anything is optimized. Commands check this
+    // too; starting now means the dashboard is complete sooner.
+    std::thread::spawn(move || st.ensure_games_scanned());
+    Ok(())
+}
+
+/// Close to the tray. The UI is what uses memory, so it is unloaded: at once in
+/// low-resource mode, otherwise when the window stays closed for a while.
+fn hide_to_tray(window: &tauri::Window) {
+    let _ = window.hide();
+    let ticket = VISIBILITY.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = window.app_handle().clone();
+    std::thread::spawn(move || {
+        let st = app.state::<Arc<AppState>>().inner().clone();
+        std::thread::sleep(if st.low_resource() { Duration::ZERO } else { UNLOAD_AFTER });
+        // A running scan or cleanup reports to the open UI; let it finish.
+        while st.is_busy() && VISIBILITY.load(Ordering::SeqCst) == ticket {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if VISIBILITY.load(Ordering::SeqCst) != ticket {
             return;
         }
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.destroy();
+        }
+        st.release_memory();
+    });
+}
+
+/// Startup tasks: the optional launch scan (after detecting games) and the
+/// optional GREEN-only automatic cleanup. Low-resource mode does none of this;
+/// everything then happens when the user asks for it.
+fn startup_tasks(app: tauri::AppHandle, st: Arc<AppState>) {
+    let s = st.settings();
+    if !s.auto_scan_on_launch || st.low_resource() {
+        return;
+    }
+    std::thread::spawn(move || {
+        st.ensure_games_scanned();
         let (_, cfg) = st.profile();
         if cfg.pause_scans_while_gaming && !st.running_games().is_empty() {
             st.logger.info(LogCategory::Cleanup, "Automatic scan skipped", "A game is running", None);
@@ -96,7 +171,7 @@ pub fn run() {
     );
 
     let mut builder = tauri::Builder::default();
-    if !elevated_relaunch {
+    if !elevated_relaunch && AppPaths::custom_root().is_none() {
         // A second launch focuses the existing window instead of starting a copy.
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
     }
@@ -129,11 +204,10 @@ pub fn run() {
             tray.build(app)?;
 
             // `--minimized` is only passed by our own startup registration when
-            // "start minimized" is enabled: the app then waits in the tray.
-            if let Some(w) = app.get_webview_window("main") {
-                if !launched_minimized {
-                    let _ = w.show();
-                }
+            // "start minimized" is enabled: the app then waits in the tray and
+            // loads no UI at all until it is opened.
+            if !launched_minimized {
+                show_main(app.handle());
             }
             startup_tasks(app.handle().clone(), start_state.clone());
             Ok(())
@@ -143,7 +217,7 @@ pub fn run() {
                 let st = window.state::<Arc<AppState>>();
                 if st.settings().minimize_to_tray {
                     api.prevent_close();
-                    let _ = window.hide();
+                    hide_to_tray(window);
                 }
             }
         })
@@ -169,6 +243,14 @@ pub fn run() {
             commands::get_candidate_ids,
             commands::clean_junk,
             commands::cancel_operation,
+            commands::scan_registry,
+            commands::get_registry_scan,
+            commands::clean_registry,
+            commands::get_registry_backups,
+            commands::restore_registry_backup,
+            commands::get_accent_palette,
+            commands::set_window_appearance,
+            commands::ui_ready,
             commands::get_startup_entries,
             commands::set_startup_entry,
             commands::get_self_startup,
@@ -184,6 +266,15 @@ pub fn run() {
             commands::get_app_info,
             commands::restart_as_admin,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running vinco");
+        .build(tauri::generate_context!())
+        .expect("error while running vinco")
+        .run(|app, event| {
+            // Unloading the UI closes the last window, which would end the app.
+            // `code` is set when quitting on purpose (tray menu, restart).
+            if let RunEvent::ExitRequested { code: None, api, .. } = event {
+                if app.state::<Arc<AppState>>().settings().minimize_to_tray {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

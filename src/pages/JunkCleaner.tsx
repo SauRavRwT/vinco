@@ -1,16 +1,28 @@
 import { listen } from "@tauri-apps/api/event";
-import { ChevronDown, ChevronRight, Lock, Search, ShieldCheck, Sparkles, Square, Trash2 } from "lucide-react";
+import { ChevronRight, Lock, Search, ShieldCheck, Sparkles, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { StackBar } from "../components/charts";
 import { useToast } from "../components/Toast";
-import { Badge, Banner, Button, Card, Checkbox, ConfirmDialog, EmptyState, Modal, PageHeader, ProgressBar, SafetyBadge, SearchInput, Segmented, Spinner } from "../components/ui";
+import { Badge, Banner, Button, Card, Checkbox, Collapse, ConfirmDialog, EmptyState, Modal, PageHeader, ProgressBar, SafetyBadge, SearchInput, Segmented, SelectionBar, Spinner, Stat, cx } from "../components/ui";
 import { api, errorText } from "../lib/api";
 import { useApp } from "../lib/app-context";
-import { bytes, dateTime, num, unixDate } from "../lib/format";
+import { bytes, dateTime, num, plural, unixDate } from "../lib/format";
 import type { Candidate, CandidateRef, CleanProgress, CleanupReport, GroupSummary, Safety, ScanProgress, ScanSummary } from "../lib/types";
 
+const EMPTY_FOLDERS = "empty_folders";
 type Sel = Map<number, CandidateRef>;
 const PAGE = 100;
+
+/** Whether a cleanup moved any files; empty folders never go to the Recycle Bin. */
+const filesRecycled = (r: CleanupReport) => r.recycled && r.deletedCount > r.foldersRemoved;
+
+function cleanedText(r: CleanupReport) {
+  const parts = [];
+  if (r.deletedCount > r.foldersRemoved || !r.deletedCount) parts.push(`${bytes(r.deletedBytes)} freed`);
+  if (filesRecycled(r)) parts.push("moved to Recycle Bin");
+  if (r.foldersRemoved) parts.push(`${plural(r.foldersRemoved, "empty folder", "empty folders")} removed`);
+  return parts.join(" · ");
+}
 
 export function JunkCleaner() {
   const toast = useToast();
@@ -63,6 +75,8 @@ export function JunkCleaner() {
   };
 
   const selected = [...sel.values()];
+  const selFolders = selected.filter((r) => r.locationKey === EMPTY_FOLDERS).length;
+  const onlyFolders = selFolders > 0 && selFolders === selected.length;
   const selBytes = selected.reduce((a, r) => a + r.size, 0);
   const selYellow = selected.filter((r) => r.safety === "yellow").length;
   const adminGroups = new Set((summary?.groups ?? []).filter((g) => g.requiresAdmin && !summary?.elevated).map((g) => g.key));
@@ -76,7 +90,7 @@ export function JunkCleaner() {
       const r = await api.cleanJunk(summary.scanId, selected.map((x) => x.id), selYellow > 0);
       setReport(r);
       setSel(new Map());
-      toast(r.deletedCount ? "ok" : "info", `${num(r.deletedCount)} item(s) cleaned`, `${bytes(r.deletedBytes)} freed${r.recycled ? " · moved to Recycle Bin" : ""}`);
+      toast(r.deletedCount ? "ok" : "info", `${num(r.deletedCount)} item(s) cleaned`, cleanedText(r));
       setSummary(await api.scanSummary());
     } catch (e) {
       toast("error", "Cleanup failed", errorText(e));
@@ -92,7 +106,7 @@ export function JunkCleaner() {
     <>
       <PageHeader
         title="Junk Cleaner"
-        subtitle="Finds temporary files Windows and apps leave behind. Game folders, saves, personal files and anything in use are never touched."
+        subtitle="Finds temporary files and empty folders that Windows and apps leave behind. Game folders, saves, personal files and anything in use are never touched."
         actions={
           scanning || cleaning ? (
             <Button icon={<Square className="size-4" />} onClick={() => void api.cancel()}>
@@ -118,7 +132,7 @@ export function JunkCleaner() {
             value={scanning ? ((scanProg?.index ?? 0) / Math.max(1, scanProg?.total ?? 1)) * 100 : ((cleanProg?.processed ?? 0) / Math.max(1, cleanProg?.total ?? 1)) * 100}
             indeterminate={scanning ? !scanProg : !cleanProg}
           />
-          <p className="mt-2 text-[12px] text-muted">{scanning ? "Scanning only — nothing is changed." : "Each file is re-checked against protected games and folders right before it is removed."}</p>
+          <p className="mt-2 text-[12px] text-muted">{scanning ? "Scanning only — nothing is changed." : "Each item is re-checked against protected games and folders right before it is removed."}</p>
         </Card>
       )}
 
@@ -147,7 +161,7 @@ export function JunkCleaner() {
 
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-2">
-              <Button icon={<ShieldCheck className="size-4" />} onClick={async () => addRefs(await api.candidateIds("green"))}>Select all safe files</Button>
+              <Button icon={<ShieldCheck className="size-4" />} onClick={async () => addRefs(await api.candidateIds("green"))}>Select all safe items</Button>
               <Button variant="ghost" onClick={() => setSel(new Map())} disabled={sel.size === 0}>Clear selection</Button>
             </div>
             <StackBar
@@ -160,7 +174,7 @@ export function JunkCleaner() {
 
           <Card padded={false} className="mb-24">
             {summary.groups.length === 0 ? (
-              <EmptyState icon={<Sparkles className="size-8" />} title="Your PC is clean">No junk files were found in the scanned locations.</EmptyState>
+              <EmptyState icon={<Sparkles className="size-8" />} title="Your PC is clean">No junk files or empty folders were found in the scanned locations.</EmptyState>
             ) : (
               <ul className="divide-y divide-line">
                 {summary.groups.map((g) => (
@@ -178,38 +192,46 @@ export function JunkCleaner() {
               </ul>
             )}
           </Card>
-
-          {sel.size > 0 && (
-            <div className="fixed bottom-5 left-[268px] right-8 z-30 mx-auto flex max-w-[1300px] items-center justify-between gap-4 rounded-xl border border-line bg-surface px-5 py-3 shadow-2xl">
-              <div className="text-[13px]">
-                <span className="font-semibold">{num(sel.size)} selected</span> · <span className="tabular">{bytes(selBytes)}</span>
-                {selYellow > 0 && <span className="ml-2"><Badge tone="warn">{num(selYellow)} optional</Badge></span>}
-                {selNeedsAdmin > 0 && <span className="ml-2"><Badge tone="danger"><Lock className="size-3" />{num(selNeedsAdmin)} need administrator</Badge></span>}
-              </div>
-              <div className="flex gap-2">
-                <Button variant="ghost" onClick={() => setSel(new Map())}>Clear</Button>
-                <Button variant="primary" icon={<Trash2 className="size-4" />} disabled={cleaning || scanning} onClick={() => setConfirm(true)}>Clean selected</Button>
-              </div>
-            </div>
-          )}
         </>
       )}
+
+      <SelectionBar
+        open={sel.size > 0}
+        actions={
+          <>
+            <Button variant="ghost" onClick={() => setSel(new Map())}>Clear</Button>
+            <Button variant="primary" icon={<Trash2 className="size-4" />} disabled={cleaning || scanning} onClick={() => setConfirm(true)}>Clean selected</Button>
+          </>
+        }
+      >
+        <span className="font-semibold">{num(sel.size)} selected</span>
+        {!onlyFolders && <span className="tabular">{bytes(selBytes)}</span>}
+        {selYellow > 0 && <Badge tone="warn">{num(selYellow)} optional</Badge>}
+        {selNeedsAdmin > 0 && <Badge tone="danger"><Lock className="size-3" />{num(selNeedsAdmin)} need administrator</Badge>}
+      </SelectionBar>
 
       <ConfirmDialog
         open={confirm}
         title={`Clean ${num(sel.size)} item${sel.size === 1 ? "" : "s"}?`}
-        confirmLabel={settings?.useRecycleBin ? "Move to Recycle Bin" : "Delete permanently"}
-        danger={!settings?.useRecycleBin}
+        confirmLabel={onlyFolders ? "Remove folders" : settings?.useRecycleBin ? "Move to Recycle Bin" : "Delete permanently"}
+        danger={!settings?.useRecycleBin && !onlyFolders}
         busy={cleaning}
         acknowledge={selYellow > 0 ? `I approve cleaning ${num(selYellow)} optional (YELLOW) item(s)` : undefined}
         onCancel={() => setConfirm(false)}
         onConfirm={() => void clean()}
       >
-        <p>
-          About <span className="font-semibold">{bytes(selBytes)}</span> will be freed.{" "}
-          {settings?.useRecycleBin ? "Files are moved to the Recycle Bin, so you can restore them." : "Files are deleted permanently (Recycle Bin is turned off in Settings)."}
-        </p>
-        <p className="text-muted">Right before removal, every file is checked again: protected games and folders, files changed since the scan and files in use are skipped automatically.</p>
+        {!onlyFolders && (
+          <p>
+            About <span className="font-semibold">{bytes(selBytes)}</span> will be freed.{" "}
+            {settings?.useRecycleBin ? "Files are moved to the Recycle Bin, so you can restore them." : "Files are deleted permanently (Recycle Bin is turned off in Settings)."}
+          </p>
+        )}
+        {selFolders > 0 && (
+          <p>
+            {onlyFolders ? "The selected folders have" : `${plural(selFolders, "empty folder has", "empty folders have")}`} no files inside. They are removed directly, not moved to the Recycle Bin; a program that still needs one normally creates it again.
+          </p>
+        )}
+        <p className="text-muted">Right before removal, every item is checked again: anything protected, changed since the scan or in use is skipped automatically.</p>
         {selNeedsAdmin > 0 && <Banner tone="warn">{num(selNeedsAdmin)} item(s) are in Windows locations that need administrator rights and will be skipped. Use "Restart as administrator" in the sidebar to include them.</Banner>}
         {selected.some((r) => r.locationKey === "recycle_bin") && <Banner tone="warn">Emptying the Recycle Bin cannot be undone.</Banner>}
       </ConfirmDialog>
@@ -228,7 +250,8 @@ export function JunkCleaner() {
               <Stat label="Skipped" value={num(report.skippedCount)} sub="kept safely" />
               <Stat label="Failed" value={num(report.failedCount)} sub={report.cancelled ? "cancelled" : "errors"} tone={report.failedCount ? "danger" : undefined} />
             </div>
-            {report.recycled && <Banner tone="ok">Removed files are in the Recycle Bin and can be restored.</Banner>}
+            {filesRecycled(report) && <Banner tone="ok">Removed files are in the Recycle Bin and can be restored.</Banner>}
+            {report.foldersRemoved > 0 && <Banner tone="info">{plural(report.foldersRemoved, "empty folder was", "empty folders were")} removed.</Banner>}
             {report.specialResults.map((s) => <Banner key={s} tone="info">{s}</Banner>)}
             {report.skipped.length > 0 && (
               <div>
@@ -244,17 +267,6 @@ export function JunkCleaner() {
         )}
       </Modal>
     </>
-  );
-}
-
-function Stat({ label, value, sub, tone }: { label: string; value: string; sub: string; tone?: "ok" | "warn" | "danger" }) {
-  const color = tone === "ok" ? "text-ok" : tone === "warn" ? "text-warn" : tone === "danger" ? "text-danger" : "";
-  return (
-    <Card>
-      <div className="text-[12px] font-medium text-muted">{label}</div>
-      <div className={`tabular mt-1 font-display text-[24px] font-semibold leading-tight ${color}`}>{value}</div>
-      <div className="mt-0.5 text-[12px] text-muted">{sub}</div>
-    </Card>
   );
 }
 
@@ -283,11 +295,11 @@ function GroupRow({
       <div className="flex items-center gap-3 px-5 py-3 hover:bg-hover">
         <Checkbox checked={selectable > 0 && selectedHere >= selectable} indeterminate={selectedHere > 0 && selectedHere < selectable} disabled={selectable === 0} onChange={onSelectGroup} />
         <button className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={onToggleExpand} aria-expanded={expanded}>
-          {expanded ? <ChevronDown className="size-4 shrink-0 text-muted" /> : <ChevronRight className="size-4 shrink-0 text-muted" />}
+          <ChevronRight className={cx("size-4 shrink-0 text-muted transition-transform", expanded && "rotate-90")} />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-medium">{g.label}</span>
-              <Badge>{g.categoryLabel}</Badge>
+              {g.categoryLabel !== g.label && <Badge>{g.categoryLabel}</Badge>}
               {needsAdmin && <Badge tone="danger"><Lock className="size-3" /> Needs administrator</Badge>}
               {!g.accessible && <Badge tone="warn">No access</Badge>}
             </div>
@@ -299,9 +311,9 @@ function GroupRow({
           {g.yellow > 0 && <Badge tone="warn">{num(g.yellow)}</Badge>}
           {g.red > 0 && <Badge tone="danger">{num(g.red)}</Badge>}
         </div>
-        <div className="tabular w-24 shrink-0 text-right font-medium">{bytes(g.bytes)}</div>
+        <div className="tabular w-24 shrink-0 text-right font-medium">{g.key === EMPTY_FOLDERS ? "—" : bytes(g.bytes)}</div>
       </div>
-      {expanded && <GroupItems groupKey={g.key} sel={sel} onItem={onItem} />}
+      <Collapse open={expanded}><GroupItems groupKey={g.key} sel={sel} onItem={onItem} /></Collapse>
     </li>
   );
 }
@@ -328,7 +340,7 @@ function GroupItems({ groupKey, sel, onItem }: { groupKey: string; sel: Sel; onI
   return (
     <div className="border-t border-line bg-surface-2 px-5 py-3">
       <div className="mb-2 flex flex-wrap items-center gap-3">
-        <SearchInput value={search} onChange={(v) => { setOffset(0); setSearch(v); }} placeholder="Filter files" />
+        <SearchInput value={search} onChange={(v) => { setOffset(0); setSearch(v); }} placeholder="Filter by name" />
         <Segmented value={safety} onChange={(v) => { setOffset(0); setSafety(v); }} options={[{ value: "all", label: "All" }, { value: "green", label: "Green" }, { value: "yellow", label: "Yellow" }, { value: "red", label: "Red" }]} />
         <span className="text-[12px] text-muted">{loading ? "Loading…" : `${num(total)} items`}</span>
       </div>
@@ -337,7 +349,7 @@ function GroupItems({ groupKey, sel, onItem }: { groupKey: string; sel: Sel; onI
           <thead className="text-left text-[11.5px] text-muted">
             <tr className="border-b border-line">
               <th className="w-9 px-3 py-1.5" />
-              <th className="px-2 py-1.5 font-medium">File</th>
+              <th className="px-2 py-1.5 font-medium">Name</th>
               <th className="px-2 py-1.5 text-right font-medium">Size</th>
               <th className="px-2 py-1.5 font-medium">Modified</th>
               <th className="px-2 py-1.5 font-medium">Safety</th>
@@ -350,14 +362,14 @@ function GroupItems({ groupKey, sel, onItem }: { groupKey: string; sel: Sel; onI
               return (
                 <tr key={c.id} className="hover:bg-hover">
                   <td className="px-3 py-1.5"><Checkbox checked={sel.has(c.id)} disabled={locked} onChange={(v) => onItem(c, v)} title={locked ? "Protected — never deleted" : undefined} /></td>
-                  <td className="max-w-[420px] px-2 py-1.5">
+                  <td className="max-w-[290px] px-2 py-1.5 2xl:max-w-[420px]">
                     <div className="truncate font-medium">{c.fileName}{c.excluded && <Badge tone="accent" className="ml-1.5">Excluded</Badge>}</div>
                     <div className="selectable truncate font-mono text-[11px] text-muted" title={c.displayPath}>{c.displayPath}</div>
                   </td>
-                  <td className="tabular px-2 py-1.5 text-right">{c.kind === "protectedFolder" ? "—" : bytes(c.size)}</td>
-                  <td className="px-2 py-1.5 text-muted">{unixDate(c.modified)}</td>
-                  <td className="px-2 py-1.5"><SafetyBadge safety={c.safety} /></td>
-                  <td className="max-w-[300px] truncate px-3 py-1.5 text-muted" title={c.reason}>{c.reason}</td>
+                  <td className="tabular px-2 py-1.5 text-right">{c.kind === "protectedFolder" || c.kind === "emptyFolder" ? "—" : bytes(c.size)}</td>
+                  <td className="whitespace-nowrap px-2 py-1.5 text-muted">{unixDate(c.modified)}</td>
+                  <td className="whitespace-nowrap px-2 py-1.5"><SafetyBadge safety={c.safety} /></td>
+                  <td className="max-w-[260px] truncate px-3 2xl:max-w-[420px] py-1.5 text-muted" title={c.reason}>{c.reason}</td>
                 </tr>
               );
             })}

@@ -15,7 +15,7 @@ impl Drop for TestKey {
 
 #[test]
 fn register_and_unregister_only_touches_own_value() {
-    let base = format!(r"Software\SmartOptimizerTests\{}", std::process::id());
+    let base = format!(r"Software\vincoTests\{}", std::process::id());
     let _guard = TestKey(base.clone());
     let keys = SelfStartupKeys { run_key: format!(r"{base}\Run"), approved_key: format!(r"{base}\Approved") };
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);

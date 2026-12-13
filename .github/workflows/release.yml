@@ -1,0 +1,57 @@
+name: Create Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write # Required to create releases and upload assets
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate release tag
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          if ($env:GITHUB_REF_NAME -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "Release tag must use vMAJOR.MINOR.PATCH, for example v1.9.3"
+          }
+          $appVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($version -ne $appVersion) {
+            throw "Tag version $version does not match package.json version $appVersion"
+          }
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Vinco executable
+        run: npm run tauri build -- --no-bundle
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $exe = "src-tauri/target/release/vinco.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Build output not found: $exe"
+          }
+          gh release create $env:RELEASE_TAG `
+            --target $env:GITHUB_SHA `
+            --title "Vinco $env:RELEASE_TAG" `
+            --generate-notes `
+            $exe

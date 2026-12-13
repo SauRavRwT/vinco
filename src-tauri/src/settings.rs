@@ -1,4 +1,4 @@
-//! Persistent application settings (JSON in `%APPDATA%\SmartOptimizer`).
+//! Persistent application settings (JSON in `%APPDATA%\vinco`).
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,49 @@ pub enum Theme {
     System,
     Dark,
     Light,
+}
+
+/// Look of the app, independent of light/dark.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Style {
+    #[default]
+    Default,
+    /// Colours follow the Windows accent colour.
+    Accent,
+    LiquidGlass,
+    FrostedGlass,
+}
+
+/// Low-resource mode: no animations or glass effects, slower refresh, no work
+/// at launch, and the UI is unloaded whenever the window is closed to the tray.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LowResourceMode {
+    /// On for PCs with little memory or few processor cores.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+/// At most this much memory (6 GB, with room for hardware-reserved memory) or
+/// this many logical cores makes a PC "low-end" for [`LowResourceMode::Auto`].
+const LOW_END_MEMORY: u64 = 6 * 1024 * 1024 * 1024 + 256 * 1024 * 1024;
+const LOW_END_CORES: usize = 2;
+
+pub fn is_low_end_device(total_memory: u64, logical_cores: usize) -> bool {
+    (total_memory > 0 && total_memory <= LOW_END_MEMORY) || (logical_cores > 0 && logical_cores <= LOW_END_CORES)
+}
+
+impl LowResourceMode {
+    pub fn is_active(self, low_end_device: bool) -> bool {
+        match self {
+            LowResourceMode::Auto => low_end_device,
+            LowResourceMode::On => true,
+            LowResourceMode::Off => false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -44,6 +87,9 @@ pub struct Settings {
     /// scan are cleaned, and they go to the Recycle Bin when that option is on.
     pub automatic_cleanup: bool,
     pub theme: Theme,
+    pub style: Style,
+    pub animations: bool,
+    pub low_resource_mode: LowResourceMode,
     pub refresh_interval_secs: u32,
     /// Process names that are never closed or suggested (lower-case).
     pub protected_apps: Vec<String>,
@@ -67,6 +113,9 @@ impl Default for Settings {
             auto_scan_on_launch: true,
             automatic_cleanup: false,
             theme: Theme::System,
+            style: Style::Default,
+            animations: true,
+            low_resource_mode: LowResourceMode::Auto,
             refresh_interval_secs: 2,
             protected_apps: Vec::new(),
             excluded_dirs: Vec::new(),
@@ -160,10 +209,23 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
+    /// `VINCO_DATA_DIR` keeps everything in one folder instead (portable use and
+    /// tests); see [`AppPaths::custom_root`].
     pub fn detect() -> Self {
-        let config_dir = dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("SmartOptimizer");
-        let data_dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("SmartOptimizer");
+        if let Some(root) = Self::custom_root() {
+            return Self::at(&root);
+        }
+        let config_dir = dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("vinco");
+        let data_dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("vinco");
         AppPaths { logs_dir: data_dir.join("logs"), config_dir, data_dir }
+    }
+
+    pub fn custom_root() -> Option<PathBuf> {
+        std::env::var_os("VINCO_DATA_DIR").map(PathBuf::from).filter(|p| p.is_absolute())
+    }
+
+    pub fn registry_backups(&self) -> PathBuf {
+        self.data_dir.join("registry-backups")
     }
 
     pub fn at(root: &Path) -> Self {
@@ -220,6 +282,19 @@ mod tests {
     fn missing_fields_use_defaults() {
         let s: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
         assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.style, Style::Default);
+        assert!(s.animations);
         assert!(!s.automatic_cleanup);
+    }
+
+    #[test]
+    fn low_resource_mode_follows_the_device_unless_set() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert!(is_low_end_device(4 * GB, 8));
+        assert!(is_low_end_device(16 * GB, 2));
+        assert!(!is_low_end_device(8 * GB, 4));
+        assert!(!is_low_end_device(0, 0), "unknown hardware is not low-end");
+        assert!(LowResourceMode::Auto.is_active(true) && !LowResourceMode::Auto.is_active(false));
+        assert!(LowResourceMode::On.is_active(false) && !LowResourceMode::Off.is_active(true));
     }
 }

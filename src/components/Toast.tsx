@@ -1,3 +1,5 @@
+import { AnimatePresence } from "motion/react";
+import * as m from "motion/react-m";
 import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
 import { cx } from "./ui";
@@ -22,9 +24,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <Ctx.Provider value={push}>
       {children}
-      <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex w-96 flex-col gap-2" aria-live="polite">
+      <div className="pointer-events-none fixed bottom-5 right-5 z-[60] flex w-96 flex-col" aria-live="polite">
+        <AnimatePresence>
         {items.map((t) => (
-          <div key={t.id} className="page-enter pointer-events-auto flex items-start gap-3 rounded-lg border border-line bg-surface px-4 py-3 shadow-xl">
+          <m.div
+            key={t.id}
+            className="overlay pointer-events-auto mt-2 flex items-start gap-3 overflow-hidden rounded-lg border border-line px-4 py-3"
+            initial={{ opacity: 0, y: 24, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, x: 48 }}
+          >
             <div className="mt-0.5">
               {t.tone === "ok" && <CheckCircle2 className="size-4 text-ok" />}
               {t.tone === "info" && <Info className="size-4 text-accent" />}
@@ -34,11 +43,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               <div className={cx("text-[13px] font-semibold", t.tone === "error" && "text-danger")}>{t.title}</div>
               {t.body && <div className="selectable mt-0.5 break-words text-[12.5px] text-muted">{t.body}</div>}
             </div>
-            <button className="rounded p-0.5 text-muted hover:bg-hover" aria-label="Dismiss" onClick={() => setItems((x) => x.filter((i) => i.id !== t.id))}>
+            <button className="rounded-full p-1 text-muted hover:bg-hover" aria-label="Dismiss" onClick={() => setItems((x) => x.filter((i) => i.id !== t.id))}>
               <X className="size-3.5" />
             </button>
-          </div>
+          </m.div>
         ))}
+        </AnimatePresence>
       </div>
     </Ctx.Provider>
   );

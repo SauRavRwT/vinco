@@ -297,6 +297,11 @@ impl SafetyManager {
     }
 
     fn check_norm(&self, norm: &str) -> Option<ProtectedPath> {
+        self.check_norm_in(norm, None)
+    }
+
+    /// `root` is treated as one more explicit location that lifts soft rules.
+    fn check_norm_in(&self, norm: &str, root: Option<&str>) -> Option<ProtectedPath> {
         for rule in &self.paths {
             if !is_within(norm, &rule.norm) {
                 continue;
@@ -307,6 +312,8 @@ impl SafetyManager {
                 let overridden = self
                     .overrides
                     .iter()
+                    .map(String::as_str)
+                    .chain(root)
                     .any(|o| o.len() >= rule.norm.len() && is_within(norm, o));
                 if overridden {
                     continue;
@@ -430,6 +437,46 @@ impl SafetyManager {
             }
         }
         Ok(())
+    }
+
+    /// Reason why the folder `path` below `root` must stay even when it is empty.
+    ///
+    /// Unlike files, empty folders may be removed directly below `AppData`, so
+    /// the soft rule covering `root` is lifted. Every more specific rule still
+    /// applies, also for a protected place *inside* the folder.
+    pub fn empty_folder_block(&self, path: &Path, root: &Path) -> Option<String> {
+        self.empty_folder_block_norm(&normalize(path), &normalize(root))
+    }
+
+    fn empty_folder_block_norm(&self, norm: &str, root: &str) -> Option<String> {
+        if root.is_empty() || norm == root || !is_within(norm, root) {
+            return Some("Outside the approved cleanup location".into());
+        }
+        if let Some(r) = self.check_norm_in(norm, Some(root)) {
+            return Some(format!("Protected: {}", r.reason));
+        }
+        if let Some(r) = self.paths.iter().find(|r| is_within(&r.norm, norm)) {
+            return Some(format!("Protected: {}", r.reason));
+        }
+        self.overrides.iter().any(|o| is_within(o, norm)).then(|| "Used by Windows or an app for temporary files".into())
+    }
+
+    /// Checks an empty folder right before it is removed, like
+    /// [`validate_deletion`](Self::validate_deletion) does for files.
+    pub fn validate_empty_folder(&self, path: &Path, root: &Path) -> Result<(), String> {
+        if let Some(why) = self.empty_folder_block(path, root) {
+            return Err(why);
+        }
+        let meta = std::fs::symlink_metadata(path).map_err(|_| "No longer exists".to_string())?;
+        if !meta.is_dir() || is_reparse_point(&meta) {
+            return Err("Not an ordinary folder".into());
+        }
+        let canon = paths::canonical(path).ok_or("Cannot resolve the real folder location")?;
+        let canon_root = paths::canonical(root).ok_or("Cannot resolve the cleanup location")?;
+        match self.empty_folder_block_norm(&normalize(&canon), &normalize(&canon_root)) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
     }
 
     /// Final gate before closing a process. Returns the reason the process must

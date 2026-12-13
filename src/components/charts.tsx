@@ -83,7 +83,7 @@ export function LineChart({ series, height = 150, max = 100, points = 60 }: { se
       <div className="mt-2 flex gap-4 pl-[30px] text-[12px] text-muted">
         {series.map((s) => (
           <span key={s.name} className="inline-flex items-center gap-1.5">
-            <span className="inline-block h-0.5 w-3 rounded" style={{ background: s.color }} />
+            <span className="inline-block h-0.5 w-3 rounded-full" style={{ background: s.color }} />
             {s.name}
             <span className="tabular font-medium text-fg">{s.values.length ? `${s.values[s.values.length - 1].toFixed(0)}%` : "—"}</span>
           </span>

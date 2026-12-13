@@ -16,6 +16,7 @@ use std::time::{Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+use crate::empty_folders;
 use crate::paths::{self, KnownDirs};
 use crate::safety_manager::{is_cloud_placeholder, is_reparse_point, is_system_file, ProtectionKind, SafetyManager};
 use crate::winutil;
@@ -43,6 +44,7 @@ pub enum JunkCategory {
     BrowserCache,
     DeliveryOptimization,
     WindowsUpdate,
+    EmptyFolders,
 }
 
 impl JunkCategory {
@@ -58,6 +60,7 @@ impl JunkCategory {
             JunkCategory::BrowserCache => "Browser cache",
             JunkCategory::DeliveryOptimization => "Delivery Optimization cache",
             JunkCategory::WindowsUpdate => "Windows Update cleanup",
+            JunkCategory::EmptyFolders => "Empty folders",
         }
     }
 }
@@ -66,6 +69,8 @@ impl JunkCategory {
 #[serde(rename_all = "camelCase")]
 pub enum CandidateKind {
     File,
+    /// A folder without any file in it (see [`crate::empty_folders`]).
+    EmptyFolder,
     /// A protected folder found inside a junk location (shown, never cleaned).
     ProtectedFolder,
     RecycleBin,
@@ -316,7 +321,7 @@ fn age_hours(modified: Option<SystemTime>) -> Option<u64> {
     modified.and_then(|m| SystemTime::now().duration_since(m).ok()).map(|d| d.as_secs() / 3600)
 }
 
-fn unix(m: Option<SystemTime>) -> Option<i64> {
+pub(crate) fn unix(m: Option<SystemTime>) -> Option<i64> {
     m.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64)
 }
 
@@ -460,6 +465,58 @@ pub fn scan_location(
     (accessible, err)
 }
 
+const EMPTY_FOLDERS: &str = "empty_folders";
+
+/// Empty folders as candidates of one group.
+pub fn empty_folder_candidates(
+    src: &empty_folders::Sources,
+    safety: &SafetyManager,
+    elevated: bool,
+    next_id: &mut u64,
+    out: &mut Vec<Candidate>,
+    cancel: &AtomicBool,
+) -> GroupSummary {
+    let category = JunkCategory::EmptyFolders;
+    let mut group = GroupSummary {
+        key: EMPTY_FOLDERS.into(),
+        label: category.label().into(),
+        category: Some(category),
+        category_label: category.label().into(),
+        root_display: category.label().into(),
+        accessible: true,
+        note: Some("Folders with no files inside. Removing them tidies up but does not free space.".into()),
+        ..Default::default()
+    };
+    for f in empty_folders::find(src, safety, elevated, cancel) {
+        let days = age_days(Some(f.newest)).unwrap_or(0);
+        let unchanged = if days == 1 { "1 day".to_string() } else { format!("{days} days") };
+        let c = Candidate {
+            id: { *next_id += 1; *next_id },
+            kind: CandidateKind::EmptyFolder,
+            display_path: paths::redact(&f.path.to_string_lossy()),
+            file_name: f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            path: f.path,
+            root: f.root,
+            location_key: EMPTY_FOLDERS.into(),
+            location_label: category.label().into(),
+            category,
+            size: 0,
+            modified: unix(Some(f.newest)),
+            safety: if f.in_temp { Safety::Green } else { Safety::Yellow },
+            reason: if f.in_temp {
+                format!("Empty temporary folder, unchanged for {unchanged}")
+            } else {
+                format!("Empty, unchanged for {unchanged}; no installed program with this name was found")
+            },
+            excluded: false,
+            requires_admin: f.requires_admin,
+        };
+        add_to_group(&mut group, &c);
+        out.push(c);
+    }
+    group
+}
+
 fn special_candidates(k: &KnownDirs, next_id: &mut u64, elevated: bool) -> Vec<(GroupSummary, Candidate)> {
     let mut v = Vec::new();
     let mut mk = |key: &str, label: &str, cat: JunkCategory, kind: CandidateKind, size: u64, reason: &str, admin: bool, note: &str| {
@@ -536,7 +593,7 @@ pub fn scan(
     let mut errors = Vec::new();
     let mut next_id = 0u64;
 
-    let total = locations.len() + usize::from(opts.include_special);
+    let total = locations.len() + 1 + usize::from(opts.include_special);
     for (i, loc) in locations.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -565,8 +622,15 @@ pub fn scan(
             groups.push(g);
         }
     }
+    if !cancel.load(Ordering::Relaxed) {
+        progress(ScanProgress { location: "Empty folders".into(), index: locations.len(), total, found: candidates.len() });
+        let g = empty_folder_candidates(&empty_folders::Sources::system(&k), safety, elevated, &mut next_id, &mut candidates, cancel);
+        if g.count > 0 {
+            groups.push(g);
+        }
+    }
     if opts.include_special && !cancel.load(Ordering::Relaxed) {
-        progress(ScanProgress { location: "Recycle Bin and Windows components".into(), index: locations.len(), total, found: candidates.len() });
+        progress(ScanProgress { location: "Recycle Bin and Windows components".into(), index: locations.len() + 1, total, found: candidates.len() });
         for (mut g, c) in special_candidates(&k, &mut next_id, elevated) {
             add_to_group(&mut g, &c);
             groups.push(g);
@@ -574,23 +638,7 @@ pub fn scan(
         }
     }
 
-    let mut totals = ScanTotals::default();
-    for c in &candidates {
-        totals.count += 1;
-        totals.bytes += c.size;
-        match c.safety {
-            Safety::Green => {
-                totals.green += 1;
-                totals.green_bytes += c.size;
-            }
-            Safety::Yellow => {
-                totals.yellow += 1;
-                totals.yellow_bytes += c.size;
-            }
-            Safety::Red => totals.red += 1,
-        }
-    }
-    totals.reclaimable_bytes = totals.green_bytes + totals.yellow_bytes;
+    let totals = total_of(&candidates);
 
     ScanResult {
         summary: ScanSummary {
@@ -606,6 +654,49 @@ pub fn scan(
             browser_caches_included: opts.include_browser_caches,
         },
         candidates,
+    }
+}
+
+fn total_of(candidates: &[Candidate]) -> ScanTotals {
+    let mut totals = ScanTotals::default();
+    for c in candidates {
+        totals.count += 1;
+        totals.bytes += c.size;
+        match c.safety {
+            Safety::Green => {
+                totals.green += 1;
+                totals.green_bytes += c.size;
+            }
+            Safety::Yellow => {
+                totals.yellow += 1;
+                totals.yellow_bytes += c.size;
+            }
+            Safety::Red => totals.red += 1,
+        }
+    }
+    totals.reclaimable_bytes = totals.green_bytes + totals.yellow_bytes;
+    totals
+}
+
+impl ScanResult {
+    /// Drop files and folders that no longer exist and count the rest again, so
+    /// the page shows what is left after a cleanup.
+    pub fn forget_removed(&mut self) {
+        self.candidates.retain(|c| !matches!(c.kind, CandidateKind::File | CandidateKind::EmptyFolder) || c.path.exists());
+        for g in &mut self.summary.groups {
+            let had_items = g.count > 0;
+            (g.count, g.bytes, g.green, g.yellow, g.red, g.green_bytes, g.yellow_bytes) = Default::default();
+            let key = g.key.clone();
+            for c in self.candidates.iter().filter(|c| c.location_key == key) {
+                add_to_group(g, c);
+            }
+            // Locations listed only because they could not be read stay listed.
+            if had_items && g.count == 0 {
+                g.key.clear();
+            }
+        }
+        self.summary.groups.retain(|g| !g.key.is_empty());
+        self.summary.totals = total_of(&self.candidates);
     }
 }
 

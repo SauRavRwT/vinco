@@ -98,14 +98,18 @@ impl Monitor {
 
     /// Classified process list; refreshed when older than `max_age`.
     pub fn processes(&mut self, safety: &SafetyManager, max_age: Duration) -> Vec<ProcessInfo> {
+        self.processes_ref(safety, max_age).to_vec()
+    }
+
+    fn processes_ref(&mut self, safety: &SafetyManager, max_age: Duration) -> &[ProcessInfo] {
         if self.processes_at.is_some_and(|t| t.elapsed() <= max_age) {
-            return self.processes.clone();
+            return &self.processes;
         }
         let svc_map = service_manager::services_by_pid(self.services(Duration::from_secs(30)));
         self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, process_manager::refresh_kind());
         self.processes = process_manager::build_list(&self.sys, safety, &mut self.publishers, &svc_map);
         self.processes_at = Some(Instant::now());
-        self.processes.clone()
+        &self.processes
     }
 
     pub fn invalidate_processes(&mut self) {
@@ -116,14 +120,22 @@ impl Monitor {
         service_manager::services_by_pid(self.services(Duration::from_secs(30)))
     }
 
-    pub fn stats(&mut self, safety: &SafetyManager) -> SystemStats {
+    /// Drop every cache. Called when the UI is unloaded; all of it is rebuilt on
+    /// demand.
+    pub fn release(&mut self) {
+        *self = Monitor::new();
+    }
+
+    /// Live statistics. The process list is the expensive part, so it may be up
+    /// to `process_age` old.
+    pub fn stats(&mut self, safety: &SafetyManager, process_age: Duration) -> SystemStats {
         self.sys.refresh_memory();
         self.sys.refresh_cpu_usage();
         if self.disks_at.elapsed() > Duration::from_secs(10) {
             self.disks.refresh(true);
             self.disks_at = Instant::now();
         }
-        let procs = self.processes(safety, Duration::from_millis(1500));
+        let procs = self.processes_ref(safety, process_age);
         let mut running_games: Vec<String> = procs.iter().filter_map(|p| p.game_name.clone()).collect();
         running_games.sort();
         running_games.dedup();

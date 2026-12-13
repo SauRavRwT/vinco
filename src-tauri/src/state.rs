@@ -10,8 +10,10 @@ use crate::game_protection::GameDb;
 use crate::junk_scanner::ScanResult;
 use crate::optimization_engine::{profile_config, ProfileConfig, ProfileKind};
 use crate::paths::KnownDirs;
+use crate::registry_cleaner::RegScan;
 use crate::safety_manager::{ProtectionKind, SafetyConfig, SafetyManager};
-use crate::settings::{AppPaths, Settings, SettingsStore};
+use crate::settings::{is_low_end_device, AppPaths, Settings, SettingsStore};
+use crate::startup_manager;
 use crate::system_monitor::Monitor;
 use crate::winutil;
 
@@ -24,12 +26,17 @@ pub struct AppState {
     pub monitor: Mutex<Monitor>,
     pub logger: ActivityLogger,
     pub scan: Mutex<Option<ScanResult>>,
+    pub registry_scan: Mutex<Option<RegScan>>,
+    pub registry_busy: AtomicBool,
     pub scan_counter: AtomicU64,
     pub cancel: AtomicBool,
     pub cleanup_running: AtomicBool,
     pub scan_running: AtomicBool,
     pub detect_lock: Mutex<()>,
     pub elevated: bool,
+    pub low_end_device: bool,
+    /// (enabled, total) startup entries for the dashboard.
+    startup_counts: Mutex<Option<(Instant, (usize, usize))>>,
     safety_cache: Mutex<Option<(Instant, Arc<SafetyManager>)>>,
 }
 
@@ -38,11 +45,16 @@ impl AppState {
         paths.ensure();
         let settings_store = SettingsStore::new(&paths.config_dir);
         let settings = settings_store.load();
+        let monitor = Monitor::new();
         AppState {
+            low_end_device: is_low_end_device(monitor.sys.total_memory(), monitor.sys.cpus().len()),
+            startup_counts: Mutex::new(None),
+            registry_scan: Mutex::new(None),
+            registry_busy: AtomicBool::new(false),
             known: KnownDirs::detect(),
             games: RwLock::new(GameDb::load(&paths.config_dir)),
             logger: ActivityLogger::new(&paths.logs_dir),
-            monitor: Mutex::new(Monitor::new()),
+            monitor: Mutex::new(monitor),
             settings: RwLock::new(settings),
             settings_store,
             scan: Mutex::new(None),
@@ -59,6 +71,47 @@ impl AppState {
 
     pub fn settings(&self) -> Settings {
         self.settings.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn low_resource(&self) -> bool {
+        self.settings.read().unwrap_or_else(|e| e.into_inner()).low_resource_mode.is_active(self.low_end_device)
+    }
+
+    /// A scan or cleanup is in progress.
+    pub fn is_busy(&self) -> bool {
+        [&self.scan_running, &self.cleanup_running, &self.registry_busy].iter().any(|b| b.load(Ordering::SeqCst))
+    }
+
+    /// Free what only the UI needs, after the UI itself was unloaded.
+    pub fn release_memory(&self) {
+        if self.is_busy() {
+            return;
+        }
+        self.monitor.lock().unwrap_or_else(|e| e.into_inner()).release();
+        *self.registry_scan.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Junk results survive a short stay in the tray, unless they are large
+        // (up to 150,000 entries) or memory is scarce. A scan is quick to repeat.
+        let mut scan = self.scan.lock().unwrap_or_else(|e| e.into_inner());
+        if self.low_resource() || scan.as_ref().is_some_and(|s| s.candidates.len() > 10_000) {
+            *scan = None;
+        }
+    }
+
+    /// Reading startup entries opens every program file for its publisher, far
+    /// too much work for each dashboard refresh.
+    pub fn startup_counts(&self) -> (usize, usize) {
+        let mut c = self.startup_counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, v)) = c.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_secs(60)) {
+            return *v;
+        }
+        let list = startup_manager::list_entries();
+        let v = (list.iter().filter(|e| e.enabled).count(), list.len());
+        *c = Some((Instant::now(), v));
+        v
+    }
+
+    pub fn invalidate_startup(&self) {
+        *self.startup_counts.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn invalidate_safety(&self) {

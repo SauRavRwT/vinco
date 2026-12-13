@@ -12,6 +12,7 @@ const cats: { value: LogCategory | "all"; label: string }[] = [
   { value: "ramOptimization", label: "RAM optimization" },
   { value: "process", label: "Processes" },
   { value: "cleanup", label: "File cleanup" },
+  { value: "registry", label: "Registry" },
   { value: "exclusion", label: "Exclusions" },
   { value: "gameDetection", label: "Game detection" },
   { value: "gameProtection", label: "Game protection" },
@@ -45,7 +46,7 @@ export function ActivityLogs() {
         }
       />
       <div className="mb-3 flex flex-wrap items-center gap-3">
-        <select value={cat} onChange={(e) => setCat(e.target.value as LogCategory | "all")} className="h-8 rounded-md border border-line-strong bg-surface-2 px-2 text-[13px] outline-none focus:border-accent" aria-label="Category">
+        <select value={cat} onChange={(e) => setCat(e.target.value as LogCategory | "all")} className="h-9 rounded-full border border-line-strong bg-surface-2 px-3 text-[13px] outline-none focus:border-accent" aria-label="Category">
           {cats.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
         </select>
         <SearchInput value={q} onChange={setQ} placeholder="Search activity" />
@@ -58,7 +59,7 @@ export function ActivityLogs() {
         ) : (
           <div className="max-h-[calc(100vh-260px)] overflow-auto">
             <table className="w-full text-[13px]">
-              <thead className="sticky top-0 bg-surface text-left text-[12px] text-muted">
+              <thead className="sticky-head sticky top-0 z-10 text-left text-[12px] text-muted">
                 <tr className="border-b border-line">
                   <th className="px-5 py-2 font-medium">Date and time</th>
                   <th className="px-2 py-2 font-medium">Action</th>

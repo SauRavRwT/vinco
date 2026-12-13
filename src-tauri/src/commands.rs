@@ -20,6 +20,7 @@ use crate::junk_scanner::{self, Candidate, Safety, ScanOptions, ScanSummary, Sca
 use crate::optimization_engine::{all_profiles, ProfileConfig, ProfileInfo, ProfileKind};
 use crate::process_manager::{self, CloseOutcome, CloseRequest, CloseResult, ProcessInfo};
 use crate::ram_optimizer::{self, OptimizationReport, RamAnalysis};
+use crate::registry_cleaner::{self, BackupInfo, RegCleanReport, RegCleanRequest, RegScan, RestoreReport, Roots};
 use crate::safety_manager::ProtectedPath;
 use crate::service_manager::ServiceInfo;
 use crate::settings::Settings;
@@ -70,12 +71,21 @@ pub struct DashboardData {
     pub cleanup_running: bool,
 }
 
+/// How old the process list may be for the dashboard counters.
+fn process_age(st: &AppState) -> Duration {
+    if st.low_resource() {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(4)
+    }
+}
+
 #[tauri::command]
 pub async fn get_dashboard(state: St<'_>) -> AppResult<DashboardData> {
     let st = state.inner().clone();
     blocking(move || {
         let safety = st.safety();
-        let stats = st.monitor.lock().unwrap_or_else(|e| e.into_inner()).stats(&safety);
+        let stats = st.monitor.lock().unwrap_or_else(|e| e.into_inner()).stats(&safety, process_age(&st));
         let (junk, last_scan_at) = st
             .scan
             .lock()
@@ -83,7 +93,7 @@ pub async fn get_dashboard(state: St<'_>) -> AppResult<DashboardData> {
             .as_ref()
             .map(|s| (Some(s.summary.totals.clone()), Some(s.summary.finished_at.clone())))
             .unwrap_or((None, None));
-        let startup = startup_manager::list_entries();
+        let (startup_enabled, startup_count) = st.startup_counts();
         let (games_count, protected_games) = {
             let db = st.games.read().unwrap_or_else(|e| e.into_inner());
             let all = db.all_games();
@@ -104,8 +114,8 @@ pub async fn get_dashboard(state: St<'_>) -> AppResult<DashboardData> {
         Ok(DashboardData {
             junk,
             last_scan_at,
-            startup_enabled: startup.iter().filter(|e| e.enabled).count(),
-            startup_count: startup.len(),
+            startup_enabled,
+            startup_count,
             games_count,
             protected_games,
             profile,
@@ -124,7 +134,7 @@ pub async fn get_system_stats(state: St<'_>) -> AppResult<SystemStats> {
     let st = state.inner().clone();
     blocking(move || {
         let safety = st.safety();
-        Ok(st.monitor.lock().unwrap_or_else(|e| e.into_inner()).stats(&safety))
+        Ok(st.monitor.lock().unwrap_or_else(|e| e.into_inner()).stats(&safety, process_age(&st)))
     })
     .await
 }
@@ -570,10 +580,14 @@ pub fn run_cleanup(app: &AppHandle, st: &AppState, request: CleanRequest) -> App
         Some(format!(
             "{} MB freed{}; {} skipped, {} failed{}",
             report.deleted_bytes / 1024 / 1024,
-            if report.recycled { " (moved to Recycle Bin)" } else { "" },
+            if report.recycled && report.deleted_count > report.folders_removed { " (moved to Recycle Bin)" } else { "" },
             report.skipped_count,
             report.failed_count,
-            if report.special_results.is_empty() { String::new() } else { format!("; {}", report.special_results.join("; ")) }
+            [
+                if report.folders_removed > 0 { format!("; {} empty folder(s) removed", report.folders_removed) } else { String::new() },
+                if report.special_results.is_empty() { String::new() } else { format!("; {}", report.special_results.join("; ")) },
+            ]
+            .concat()
         )),
         None,
     );
@@ -581,7 +595,7 @@ pub fn run_cleanup(app: &AppHandle, st: &AppState, request: CleanRequest) -> App
     if report.deleted_count > 0 {
         let mut guard = st.scan.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(scan) = guard.as_mut() {
-            scan.candidates.retain(|c| c.kind != junk_scanner::CandidateKind::File || c.path.exists());
+            scan.forget_removed();
         }
     }
     if settings.notifications.on_cleanup_complete {
@@ -602,6 +616,137 @@ pub fn cancel_operation(state: St<'_>) {
     state.cancel.store(true, Ordering::SeqCst);
 }
 
+// Registry cleaner
+
+/// Marks the registry cleaner as busy until dropped.
+struct RegistryBusy(Arc<AppState>);
+
+impl RegistryBusy {
+    fn start(st: &Arc<AppState>) -> AppResult<Self> {
+        if st.registry_busy.swap(true, Ordering::SeqCst) {
+            return Err(AppError::msg("The registry cleaner is already working"));
+        }
+        Ok(RegistryBusy(st.clone()))
+    }
+}
+
+impl Drop for RegistryBusy {
+    fn drop(&mut self) {
+        self.0.registry_busy.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+pub async fn scan_registry(state: St<'_>) -> AppResult<RegScan> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let _busy = RegistryBusy::start(&st)?;
+        st.ensure_games_scanned();
+        let r = registry_cleaner::scan(st.next_scan_id(), &Roots::system(), &st.safety(), st.elevated);
+        st.logger.info(
+            LogCategory::Registry,
+            "Registry scan (nothing changed)",
+            &format!("{} entries found", r.total),
+            Some(format!("{} safe, {} optional, {} potentially harmful, {} of protected software skipped", r.safe, r.optional, r.harmful, r.protected_skipped)),
+        );
+        *st.registry_scan.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+        Ok(r)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_registry_scan(state: St<'_>) -> AppResult<Option<RegScan>> {
+    Ok(state.registry_scan.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+#[tauri::command]
+pub async fn clean_registry(state: St<'_>, request: RegCleanRequest, confirmed: bool) -> AppResult<RegCleanReport> {
+    require_confirmation(confirmed, "cleaning the registry needs your confirmation")?;
+    let st = state.inner().clone();
+    blocking(move || {
+        let _busy = RegistryBusy::start(&st)?;
+        st.ensure_games_scanned();
+        st.invalidate_safety();
+        let safety = st.safety();
+        let mut guard = st.registry_scan.lock().unwrap_or_else(|e| e.into_inner());
+        let scan = guard.as_mut().ok_or_else(|| AppError::msg("Scan the registry first"))?;
+        let report = registry_cleaner::clean(scan, &request, &Roots::system(), &safety, st.elevated, &st.paths.registry_backups())
+            .inspect_err(|e| st.logger.fail(LogCategory::Registry, "Registry cleanup", "Registry", e.to_string()))?;
+        for f in scan.findings().filter(|f| report.removed_ids.contains(&f.id)) {
+            let name = f.value_name.as_ref().map(|v| format!(" → {v}")).unwrap_or_default();
+            st.logger.ok(LogCategory::Registry, "Removed registry entry", &format!("{}{name}", f.location), report.backup_id.as_ref().map(|b| format!("Backup {b}")));
+        }
+        scan.forget(&report.removed_ids);
+        st.logger.log(
+            LogCategory::Registry,
+            "Registry cleanup",
+            &format!("{} of {} selected entries removed", report.removed, report.requested),
+            if report.removed == report.requested { LogResult::Success } else if report.removed > 0 { LogResult::Partial } else { LogResult::Skipped },
+            report.backup_id.as_ref().map(|b| format!("Backup {b}; {} skipped, {} failed", report.skipped.len() - report.failed, report.failed)),
+            None,
+        );
+        st.invalidate_startup();
+        Ok(report)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_registry_backups(state: St<'_>) -> AppResult<Vec<BackupInfo>> {
+    let st = state.inner().clone();
+    blocking(move || Ok(registry_cleaner::list_backups(&st.paths.registry_backups()))).await
+}
+
+#[tauri::command]
+pub async fn restore_registry_backup(state: St<'_>, id: String, confirmed: bool) -> AppResult<RestoreReport> {
+    require_confirmation(confirmed, "restoring a registry backup needs your confirmation")?;
+    let st = state.inner().clone();
+    blocking(move || {
+        let _busy = RegistryBusy::start(&st)?;
+        let r = registry_cleaner::restore(&st.paths.registry_backups(), &id, &Roots::system())
+            .inspect_err(|e| st.logger.fail(LogCategory::Registry, "Restore registry backup", &id, e.to_string()))?;
+        // The stored scan no longer matches the registry.
+        *st.registry_scan.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        st.invalidate_startup();
+        st.logger.log(
+            LogCategory::Registry,
+            "Restored registry backup",
+            &format!("Backup {id}"),
+            if r.failed.is_empty() { LogResult::Success } else if r.restored > 0 { LogResult::Partial } else { LogResult::Failed },
+            Some(format!("{} restored, {} already present, {} failed", r.restored, r.kept, r.failed.len())),
+            None,
+        );
+        Ok(r)
+    })
+    .await
+}
+
+// Appearance
+
+/// Accent shades from lightest to darkest, or an empty list when unavailable.
+#[tauri::command]
+pub fn get_accent_palette() -> Vec<String> {
+    winutil::accent_palette().unwrap_or_default()
+}
+
+/// Match the title bar to the theme and turn the Windows backdrop material on
+/// or off. `dark: None` follows the system.
+#[tauri::command]
+pub async fn set_window_appearance(window: tauri::WebviewWindow, dark: Option<bool>, backdrop: bool) -> AppResult<()> {
+    use tauri::window::{Effect, EffectsBuilder};
+    let theme = dark.map(|d| if d { tauri::Theme::Dark } else { tauri::Theme::Light });
+    let effects = backdrop.then(|| EffectsBuilder::new().effect(Effect::Acrylic).build());
+    window.set_theme(theme).and_then(|_| window.set_effects(effects)).map_err(|e| AppError::msg(e.to_string()))
+}
+
+/// The UI has drawn its first frame in the right colours.
+#[tauri::command]
+pub fn ui_ready(window: tauri::WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 // Startup
 
 #[tauri::command]
@@ -614,6 +759,7 @@ pub async fn set_startup_entry(state: St<'_>, id: String, enabled: bool) -> AppR
     let st = state.inner().clone();
     blocking(move || match startup_manager::set_entry_enabled(&id, enabled) {
         Ok(e) => {
+            st.invalidate_startup();
             st.logger.ok(LogCategory::Startup, if enabled { "Enabled startup entry" } else { "Disabled startup entry (reversible)" }, &format!("{} — {}", e.name, e.location), None);
             Ok(e)
         }
@@ -632,6 +778,7 @@ pub async fn get_self_startup() -> AppResult<SelfStartupStatus> {
 
 pub fn apply_self_startup(st: &AppState, enabled: bool, minimized: bool) -> AppResult<SelfStartupStatus> {
     let keys = SelfStartupKeys::default();
+    st.invalidate_startup();
     if enabled {
         let exe = std::env::current_exe()?;
         startup_manager::register_self(&keys, &exe, minimized)?;
@@ -789,6 +936,8 @@ pub struct AppInfo {
     pub elevated: bool,
     pub config_dir: String,
     pub logs_dir: String,
+    pub registry_backup_dir: String,
+    pub low_end_device: bool,
 }
 
 #[tauri::command]
@@ -798,6 +947,8 @@ pub fn get_app_info(state: St<'_>) -> AppInfo {
         elevated: state.elevated,
         config_dir: paths::redact(&state.paths.config_dir.to_string_lossy()),
         logs_dir: paths::redact(&state.paths.logs_dir.to_string_lossy()),
+        registry_backup_dir: paths::redact(&state.paths.registry_backups().to_string_lossy()),
+        low_end_device: state.low_end_device,
     }
 }
 

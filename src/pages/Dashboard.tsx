@@ -5,7 +5,7 @@ import { Badge, Banner, Button, Card, CardTitle, KeyValue, PageHeader, Spinner }
 import { api } from "../lib/api";
 import { useApp } from "../lib/app-context";
 import { bytes, num, pct, relative, uptime } from "../lib/format";
-import { usePolling } from "../lib/hooks";
+import { LOW_RESOURCE_INTERVAL, usePolling } from "../lib/hooks";
 import type { DashboardData } from "../lib/types";
 
 // Kept at module level so history survives page switches.
@@ -16,8 +16,9 @@ function tone(v: number): "accent" | "warn" | "danger" {
 }
 
 export function Dashboard() {
-  const { settings, navigate } = useApp();
-  const interval = (settings?.refreshIntervalSecs ?? 2) * 1000;
+  const { settings, navigate, low } = useApp();
+  const wanted = (settings?.refreshIntervalSecs ?? 2) * 1000;
+  const interval = low ? Math.max(LOW_RESOURCE_INTERVAL, wanted) : wanted;
   const lastTs = useRef(0);
   const { data, error } = usePolling<DashboardData>(api.dashboard, interval, (d) => {
     if (d.stats.timestampMs === lastTs.current) return;

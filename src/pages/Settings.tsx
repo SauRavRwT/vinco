@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import { useState } from "react";
+import { AppearanceSettings, PerformanceSettings } from "../components/AppearanceSettings";
 import { useToast } from "../components/Toast";
 import {
   Badge,
@@ -18,7 +19,6 @@ import {
   ConfirmDialog,
   KeyValue,
   PageHeader,
-  Segmented,
   Spinner,
   TextInput,
   Toggle,
@@ -26,7 +26,7 @@ import {
 import { api, errorText } from "../lib/api";
 import { useApp } from "../lib/app-context";
 import { useAsync } from "../lib/hooks";
-import type { Settings, Theme } from "../lib/types";
+import type { Settings } from "../lib/types";
 
 function Section({
   title,
@@ -50,7 +50,7 @@ function Section({
 
 export function SettingsPage() {
   const toast = useToast();
-  const { settings, saveSettings, setSettingsLocal, info, navigate } = useApp();
+  const { settings, saveSettings, setSettingsLocal, info, navigate, low } = useApp();
   const [confirmAuto, setConfirmAuto] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [newApp, setNewApp] = useState("");
@@ -61,10 +61,10 @@ export function SettingsPage() {
 
   if (!settings) return <Spinner />;
 
-  const save = async (patch: Partial<Settings>, msg = "Settings saved") => {
+  const save = async (patch: Partial<Settings>, msg: string | null = "Settings saved") => {
     try {
-      await saveSettings({ ...settings, ...patch });
-      toast("ok", msg);
+      await saveSettings(patch);
+      if (msg) toast("ok", msg);
       if (patch.excludedDirs) void paths.reload();
     } catch (e) {
       toast("error", "Could not save settings", errorText(e));
@@ -85,6 +85,14 @@ export function SettingsPage() {
     <>
       <PageHeader title="Settings" />
 
+      <Section title="Appearance">
+        <AppearanceSettings settings={settings} save={save} />
+      </Section>
+
+      <Section title="Performance">
+        <PerformanceSettings settings={settings} save={save} />
+      </Section>
+
       <Section title="General">
         <Toggle
           checked={settings.launchOnStartup}
@@ -103,7 +111,7 @@ export function SettingsPage() {
           checked={settings.startMinimized}
           onChange={(v) => void save({ startMinimized: v })}
           label="Start minimized"
-          description="When launched with Windows, wait in the notification area"
+          description="When launched with Windows, wait in the notification area without loading the window"
         />
         <Toggle
           checked={settings.minimizeToTray}
@@ -114,7 +122,7 @@ export function SettingsPage() {
           checked={settings.autoScanOnLaunch}
           onChange={(v) => void save({ autoScanOnLaunch: v })}
           label="Scan for junk automatically on launch"
-          description="Scanning only reads files; nothing is cleaned"
+          description={low ? "Paused while low-resource mode is on" : "Scanning only reads files; nothing is cleaned"}
         />
         <Toggle
           checked={settings.automaticCleanup}
@@ -128,7 +136,7 @@ export function SettingsPage() {
           <div>
             <div className="text-[13.5px]">Refresh interval</div>
             <div className="mt-0.5 text-[12.5px] text-muted">
-              How often live statistics update
+              How often live statistics update{low && " (at least 5 seconds in low-resource mode)"}
             </div>
           </div>
           <div className="flex items-center gap-3">
@@ -152,21 +160,6 @@ export function SettingsPage() {
               {settings.refreshIntervalSecs}s
             </span>
           </div>
-        </div>
-      </Section>
-
-      <Section title="Appearance">
-        <div className="flex items-center justify-between py-2.5">
-          <div className="text-[13.5px]">Theme</div>
-          <Segmented<Theme>
-            value={settings.theme}
-            onChange={(v) => void save({ theme: v }, "Theme changed")}
-            options={[
-              { value: "system", label: "System" },
-              { value: "light", label: "Light" },
-              { value: "dark", label: "Dark" },
-            ]}
-          />
         </div>
       </Section>
 
@@ -247,11 +240,11 @@ export function SettingsPage() {
             {settings.protectedApps.map((a) => (
               <span
                 key={a}
-                className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-2 py-0.5 pl-2 pr-1 text-[12.5px]"
+                className="inline-flex items-center gap-1 rounded-full border border-line bg-surface-2 py-0.5 pl-2.5 pr-1 text-[12.5px]"
               >
                 {a}
                 <button
-                  className="rounded p-0.5 text-muted hover:bg-hover"
+                  className="rounded-full p-0.5 text-muted hover:bg-hover"
                   aria-label={`Remove ${a}`}
                   onClick={() =>
                     void save(
@@ -340,7 +333,7 @@ export function SettingsPage() {
                   {d}
                 </span>
                 <button
-                  className="rounded p-1 text-muted hover:bg-hover"
+                  className="rounded-full p-1 text-muted hover:bg-hover"
                   aria-label={`Remove ${d}`}
                   onClick={() =>
                     void save(

@@ -1,5 +1,5 @@
 //! Activity log: every important action is recorded as a JSON line in
-//! `%LOCALAPPDATA%\SmartOptimizer\logs\activity.jsonl`.
+//! `%LOCALAPPDATA%\vinco\logs\activity.jsonl`.
 //!
 //! Entries never contain file contents. Paths are redacted so the Windows
 //! account name is replaced by `%USERPROFILE%`.
@@ -22,6 +22,7 @@ pub enum LogCategory {
     RamOptimization,
     Process,
     Cleanup,
+    Registry,
     Exclusion,
     GameDetection,
     GameProtection,

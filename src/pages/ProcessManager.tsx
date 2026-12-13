@@ -24,6 +24,7 @@ import {
   cx,
 } from "../components/ui";
 import { api, errorText } from "../lib/api";
+import { useApp } from "../lib/app-context";
 import { bytes, num, pct } from "../lib/format";
 import { useAsync } from "../lib/hooks";
 import type {
@@ -80,6 +81,7 @@ export function ProcessManager() {
 
 function ProcessesTab() {
   const toast = useToast();
+  const { low } = useApp();
   const { data, loading, error, reload, setData } = useAsync(() =>
     api.processes(true),
   );
@@ -94,15 +96,17 @@ function ProcessesTab() {
 
   useEffect(() => {
     const t = window.setInterval(
-      () =>
+      () => {
+        if (document.visibilityState !== "visible") return;
         api
           .processes()
           .then(setData)
-          .catch(() => {}),
-      4000,
+          .catch(() => {});
+      },
+      low ? 10000 : 4000,
     );
     return () => window.clearInterval(t);
-  }, [setData]);
+  }, [setData, low]);
 
   const procs = data ?? [];
   const counts = useMemo(() => {
@@ -268,7 +272,7 @@ function ProcessesTab() {
         <Card padded={false} className="min-w-0 flex-1 overflow-hidden">
           <div className="max-h-[calc(100vh-330px)] overflow-auto">
             <table className="w-full text-[13px]">
-              <thead className="sticky top-0 z-10 bg-surface text-left text-[12px] text-muted">
+              <thead className="sticky-head sticky top-0 z-10 text-left text-[12px] text-muted">
                 <tr className="border-b border-line">
                   <th className="w-10 px-4 py-2" />
                   <th className="px-2 py-2 font-medium">Name</th>
@@ -384,7 +388,7 @@ function ProcessesTab() {
                 </Badge>
               </div>
               <button
-                className="rounded p-1 text-muted hover:bg-hover"
+                className="rounded-full p-1 text-muted hover:bg-hover"
                 onClick={() => setDetail(null)}
                 aria-label="Close details"
               >
@@ -410,7 +414,7 @@ function ProcessesTab() {
               <KeyValue k="Session" v={detail.sessionId ?? "—"} />
             </div>
             <div className="mt-2 text-[12px] text-muted">Executable path</div>
-            <div className="selectable mt-0.5 break-all rounded bg-surface-2 px-2 py-1.5 font-mono text-[11.5px]">
+            <div className="selectable mt-0.5 break-all rounded-sm bg-surface-2 px-2 py-1.5 font-mono text-[11.5px]">
               {detail.exePath ?? "Not available (insufficient rights)"}
             </div>
             <div className="mt-3 text-[12px] text-muted">
@@ -524,7 +528,7 @@ function ServicesTab() {
       <Card padded={false}>
         <div className="max-h-[calc(100vh-330px)] overflow-auto">
           <table className="w-full text-[13px]">
-            <thead className="sticky top-0 bg-surface text-left text-[12px] text-muted">
+            <thead className="sticky-head sticky top-0 z-10 text-left text-[12px] text-muted">
               <tr className="border-b border-line">
                 <th className="px-4 py-2 font-medium">Service</th>
                 <th className="px-2 py-2 font-medium">State</th>

@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText } from "./api";
+import { useApp } from "./app-context";
+
+/** Fastest refresh in low-resource mode. */
+export const LOW_RESOURCE_INTERVAL = 5000;
 
 /** Load data once (and on demand via `reload`). */
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
@@ -33,7 +37,9 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
 }
 
 /** Poll a function every `intervalMs` while the document is visible. */
-export function usePolling<T>(fn: () => Promise<T>, intervalMs: number, onData?: (v: T) => void) {
+export function usePolling<T>(fn: () => Promise<T>, wantedMs: number, onData?: (v: T) => void) {
+  const { low } = useApp();
+  const intervalMs = low ? Math.max(LOW_RESOURCE_INTERVAL, wantedMs) : wantedMs;
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fnRef = useRef(fn);
@@ -58,9 +64,17 @@ export function usePolling<T>(fn: () => Promise<T>, intervalMs: number, onData?:
       }
       if (alive) timer = window.setTimeout(tick, intervalMs);
     };
+    // Refresh at once when the window comes back instead of showing old numbers.
+    const onVisible = () => {
+      if (document.visibilityState !== "visible" || !alive) return;
+      window.clearTimeout(timer);
+      void tick();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     void tick();
     return () => {
       alive = false;
+      document.removeEventListener("visibilitychange", onVisible);
       if (timer) window.clearTimeout(timer);
     };
   }, [intervalMs]);

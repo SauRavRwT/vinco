@@ -212,9 +212,10 @@ export type JunkCategory =
   | "appTemp"
   | "browserCache"
   | "deliveryOptimization"
-  | "windowsUpdate";
+  | "windowsUpdate"
+  | "emptyFolders";
 
-export type CandidateKind = "file" | "protectedFolder" | "recycleBin" | "deliveryOptimization" | "componentCleanup";
+export type CandidateKind = "file" | "emptyFolder" | "protectedFolder" | "recycleBin" | "deliveryOptimization" | "componentCleanup";
 
 export interface Candidate {
   id: number;
@@ -294,6 +295,8 @@ export interface CleanupReport {
   scanId: number;
   requested: number;
   deletedCount: number;
+  /** Deleted items that were empty folders; these are never in the Recycle Bin. */
+  foldersRemoved: number;
   deletedBytes: number;
   skippedCount: number;
   failedCount: number;
@@ -359,6 +362,7 @@ export type LogCategory =
   | "ramOptimization"
   | "process"
   | "cleanup"
+  | "registry"
   | "exclusion"
   | "gameDetection"
   | "gameProtection"
@@ -382,6 +386,8 @@ export interface LogEntry {
 }
 
 export type Theme = "system" | "dark" | "light";
+export type Style = "default" | "accent" | "liquidGlass" | "frostedGlass";
+export type LowResourceMode = "auto" | "on" | "off";
 
 export interface NotificationSettings {
   enabled: boolean;
@@ -398,6 +404,9 @@ export interface Settings {
   autoScanOnLaunch: boolean;
   automaticCleanup: boolean;
   theme: Theme;
+  style: Style;
+  animations: boolean;
+  lowResourceMode: LowResourceMode;
   refreshIntervalSecs: number;
   protectedApps: string[];
   excludedDirs: string[];
@@ -419,4 +428,77 @@ export interface AppInfo {
   elevated: boolean;
   configDir: string;
   logsDir: string;
+  registryBackupDir: string;
+  lowEndDevice: boolean;
+}
+
+export type RegCategory =
+  | "harmful"
+  | "emptyKey"
+  | "startupLeftover"
+  | "appPath"
+  | "openWith"
+  | "uninstallLeftover"
+  | "sharedDll"
+  | "muiCache"
+  | "compatStore";
+
+export interface RegFinding {
+  id: number;
+  category: RegCategory;
+  safety: Safety;
+  title: string;
+  location: string;
+  valueName: string | null;
+  data: string;
+  reason: string;
+  requiresAdmin: boolean;
+}
+
+export interface RegGroup {
+  category: RegCategory;
+  label: string;
+  description: string;
+  findings: RegFinding[];
+}
+
+export interface RegScan {
+  scanId: number;
+  finishedAt: string;
+  durationMs: number;
+  groups: RegGroup[];
+  total: number;
+  safe: number;
+  optional: number;
+  harmful: number;
+  protectedSkipped: number;
+  elevated: boolean;
+}
+
+export interface RegSkipped {
+  location: string;
+  reason: string;
+}
+
+export interface RegCleanReport {
+  requested: number;
+  removed: number;
+  skipped: RegSkipped[];
+  failed: number;
+  backupId: string | null;
+}
+
+export interface RegBackup {
+  id: string;
+  createdAt: string;
+  restoredAt: string | null;
+  count: number;
+  titles: string[];
+  regFile: string;
+}
+
+export interface RegRestoreReport {
+  restored: number;
+  kept: number;
+  failed: RegSkipped[];
 }
