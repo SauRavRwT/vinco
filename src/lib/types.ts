@@ -142,6 +142,21 @@ export interface RamAnalysis {
   profile: ProfileKind;
   thresholdMb: number;
   notes: string[];
+  auto: AutoStatus;
+}
+
+export interface AutoRun {
+  at: string;
+  memoryPercentBefore: number;
+  closed: string[];
+  notClosed: string[];
+  availableChangeBytes: number;
+}
+
+export interface AutoStatus {
+  enabled: boolean;
+  atPercent: number;
+  lastRun: AutoRun | null;
 }
 
 export interface OptimizationReport {
@@ -343,6 +358,8 @@ export interface ProfileConfig {
   preselectSafeFiles: boolean;
   quietNotifications: boolean;
   pauseScansWhileGaming: boolean;
+  autoOptimize: boolean;
+  autoOptimizeAtPercent: number;
 }
 
 export interface ProfileInfo {

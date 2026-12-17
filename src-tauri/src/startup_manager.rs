@@ -5,9 +5,13 @@
 //! registry keys. The original `Run` value or shortcut is **never deleted**, so
 //! every change is fully reversible.
 //!
-//! This application's own startup is registered as a per-user `Run` value
+//! This application's own startup: the release build always runs as
+//! administrator, and Windows does not start such programs from `Run` keys at
+//! sign-in. So, when elevated, it is registered as a scheduled task for the
+//! current user only (trigger: this user signs in; run level: highest), named
+//! [`TASK_NAME`]. Without elevation (debug builds) the per-user `Run` value
 //! (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SmartSystemOptimizer`)
-//! and removed again when disabled. No scheduled tasks or services are created.
+//! is used. Either is removed again when disabled; no services are created.
 
 use std::path::{Path, PathBuf};
 
@@ -323,6 +327,7 @@ pub fn unregister_self(keys: &SelfStartupKeys) -> AppResult<bool> {
     Ok(true)
 }
 
+/// The `Run`-value registration only (see [`self_startup_status`]).
 pub fn self_status(keys: &SelfStartupKeys) -> SelfStartupStatus {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let command = hkcu.open_subkey(&keys.run_key).ok().and_then(|k| k.get_value::<String, _>(APP_VALUE_NAME).ok());
@@ -339,9 +344,172 @@ pub fn self_status(keys: &SelfStartupKeys) -> SelfStartupStatus {
     }
 }
 
+// Scheduled-task registration (elevated)
+
+/// Name of this app's own sign-in task in Task Scheduler.
+pub const TASK_NAME: &str = "vinco (start at sign-in)";
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// `DOMAIN\user` of the signed-in user.
+pub fn current_user() -> Option<String> {
+    let user = std::env::var("USERNAME").ok().filter(|u| !u.is_empty())?;
+    Some(match std::env::var("USERDOMAIN").ok().filter(|d| !d.is_empty()) {
+        Some(d) => format!(r"{d}\{user}"),
+        None => user,
+    })
+}
+
+/// Task definition: start `exe` with the highest privileges when `user` signs
+/// in, for that user only, with no time limit and also on battery.
+pub fn task_xml(exe: &Path, minimized: bool, user: &str) -> String {
+    let user = xml_escape(user);
+    let exe = xml_escape(&exe.display().to_string());
+    let args = if minimized { "<Arguments>--minimized</Arguments>" } else { "" };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts vinco with administrator privileges when you sign in. Managed with "Launch when Windows starts" in vinco's Settings.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command>{args}</Exec></Actions>
+</Task>
+"#
+    )
+}
+
+fn schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("schtasks.exe").args(args).creation_flags(CREATE_NO_WINDOW).output()
+}
+
+/// schtasks prints UTF-16 when asked for XML and the console code page otherwise.
+fn decode_output(bytes: &[u8]) -> String {
+    let utf16 = bytes.len() >= 2 && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.iter().skip(1).step_by(2).take(64).all(|b| *b == 0));
+    if utf16 {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units).trim_start_matches('\u{feff}').to_string()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn failure(out: &std::process::Output) -> AppError {
+    let text = decode_output(&out.stderr);
+    let text = text.trim();
+    AppError::msg(if text.is_empty() { "Task Scheduler refused the change".to_string() } else { text.to_string() })
+}
+
+pub fn register_self_task(exe: &Path, minimized: bool) -> AppResult<()> {
+    let user = current_user().ok_or_else(|| AppError::msg("Could not tell which user is signed in"))?;
+    let xml = task_xml(exe, minimized, &user);
+    let file = std::env::temp_dir().join(format!("vinco-task-{}.xml", std::process::id()));
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
+    std::fs::write(&file, bytes)?;
+    let out = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &file.to_string_lossy(), "/F"]);
+    let _ = std::fs::remove_file(&file);
+    let out = out?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(failure(&out))
+    }
+}
+
+fn query_task_xml() -> Option<String> {
+    let out = schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]).ok()?;
+    out.status.success().then(|| decode_output(&out.stdout))
+}
+
+/// Remove this app's own sign-in task. `Ok(false)` when there is none.
+pub fn unregister_self_task() -> AppResult<bool> {
+    if query_task_xml().is_none() {
+        return Ok(false);
+    }
+    let out = schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])?;
+    if out.status.success() {
+        Ok(true)
+    } else {
+        Err(failure(&out))
+    }
+}
+
+fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&format!("</{name}>"))? + start;
+    Some(&xml[start..end])
+}
+
+/// Command line of a task definition, and whether it is enabled.
+pub fn parse_task(xml: &str) -> Option<(String, bool)> {
+    let exe = xml_unescape(tag(xml, "Command")?.trim());
+    let args = tag(xml, "Arguments").map(|a| xml_unescape(a.trim())).unwrap_or_default();
+    let command = if args.is_empty() { format!("\"{exe}\"") } else { format!("\"{exe}\" {args}") };
+    Some((command, !xml.contains("<Enabled>false</Enabled>")))
+}
+
+/// This app's startup registration: the sign-in task, or else the `Run` value.
+pub fn self_startup_status() -> SelfStartupStatus {
+    if let Some((command, enabled)) = query_task_xml().as_deref().and_then(parse_task) {
+        return SelfStartupStatus {
+            registered: true,
+            minimized: command.contains("--minimized"),
+            command: Some(paths::redact(&command)),
+            disabled_in_task_manager: !enabled,
+        };
+    }
+    self_status(&SelfStartupKeys::default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_definition_roundtrip() {
+        let exe = Path::new(r"C:\Users\A & B\AppData\Local\vinco\vinco.exe");
+        let xml = task_xml(exe, true, r"PC\A & B");
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains(r"<UserId>PC\A &amp; B</UserId>"));
+        let (command, enabled) = parse_task(&xml).unwrap();
+        assert_eq!(command, r#""C:\Users\A & B\AppData\Local\vinco\vinco.exe" --minimized"#);
+        assert!(enabled);
+        let (command, _) = parse_task(&task_xml(exe, false, "u")).unwrap();
+        assert!(!command.contains("--minimized"));
+        assert!(!parse_task(&xml.replacen("<Enabled>true</Enabled>", "<Enabled>false</Enabled>", 1)).unwrap().1);
+    }
+
+    #[test]
+    fn decodes_both_schtasks_encodings() {
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("<Task/>".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(decode_output(&utf16), "<Task/>");
+        assert_eq!(decode_output(b"ERROR: x"), "ERROR: x");
+    }
 
     #[test]
     fn approved_flag_semantics() {

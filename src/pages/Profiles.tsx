@@ -68,7 +68,7 @@ export function Profiles() {
     <>
       <PageHeader
         title="Optimization Profiles"
-        subtitle="Profiles change how vinco behaves. They never disable Windows services, security features or updates to inflate benchmark numbers."
+        subtitle="Profiles change how vinco behaves, including whether it closes applications automatically when memory runs low. They never disable Windows services, security features or updates to inflate benchmark numbers."
       />
       {loading && !data ? (
         <Spinner />
@@ -144,7 +144,7 @@ export function Profiles() {
                     setCustom({ ...custom, suggestProcessClosing: v })
                   }
                   label="Suggest applications to close"
-                  description="Shown in the RAM Optimizer; nothing is closed without confirmation"
+                  description="Shown in the RAM Optimizer"
                 />
                 <div className="flex items-center justify-between gap-6 py-2.5">
                   <div>
@@ -178,12 +178,49 @@ export function Profiles() {
                   </div>
                 </div>
                 <Toggle
+                  checked={custom.autoOptimize}
+                  disabled={!custom.suggestProcessClosing}
+                  onChange={(v) => setCustom({ ...custom, autoOptimize: v })}
+                  label="Close applications automatically when memory runs low"
+                  description="The largest open applications above the threshold are asked to close (never forced) until memory use is back under the limit. Games, launchers, anti-cheat, security software, excluded apps and the window you are using are never closed."
+                />
+                {custom.autoOptimize && custom.suggestProcessClosing && (
+                  <div className="flex items-center justify-between gap-6 py-2.5">
+                    <div>
+                      <div className="text-[13.5px]">Run when memory use reaches</div>
+                      <div className="mt-0.5 text-[12.5px] text-muted">
+                        Checked every 20 seconds (every minute in low-resource mode)
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={50}
+                        max={95}
+                        step={5}
+                        value={custom.autoOptimizeAtPercent}
+                        onChange={(e) =>
+                          setCustom({
+                            ...custom,
+                            autoOptimizeAtPercent: Number(e.target.value),
+                          })
+                        }
+                        className="w-48 accent-[var(--app-accent)]"
+                        aria-label="Memory use that starts automatic optimization"
+                      />
+                      <span className="tabular w-20 text-right text-[13px] font-medium">
+                        {custom.autoOptimizeAtPercent}%
+                      </span>
+                    </div>
+                  </div>
+                )}
+                <Toggle
                   checked={custom.includeBackgroundApps}
                   onChange={(v) =>
                     setCustom({ ...custom, includeBackgroundApps: v })
                   }
                   label="Include background applications"
-                  description="Windowless user applications (never services, drivers, security or games)"
+                  description="Windowless user applications (never services, drivers, security or games). They are only ever ended with your confirmation, never automatically."
                 />
                 <Toggle
                   checked={custom.preselectSafeFiles}

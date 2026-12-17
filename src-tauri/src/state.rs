@@ -1,5 +1,6 @@
 //! Shared application state.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use crate::game_protection::GameDb;
 use crate::junk_scanner::ScanResult;
 use crate::optimization_engine::{profile_config, ProfileConfig, ProfileKind};
 use crate::paths::KnownDirs;
+use crate::ram_optimizer::AutoRun;
 use crate::registry_cleaner::RegScan;
 use crate::safety_manager::{ProtectionKind, SafetyConfig, SafetyManager};
 use crate::settings::{is_low_end_device, AppPaths, Settings, SettingsStore};
@@ -35,6 +37,17 @@ pub struct AppState {
     pub detect_lock: Mutex<()>,
     pub elevated: bool,
     pub low_end_device: bool,
+    /// Applications (by group key) closed by automatic optimization, and when.
+    /// They are not closed automatically again for a while: reopening one
+    /// means the user wants it.
+    pub auto_closed: Mutex<HashMap<String, Instant>>,
+    /// When the last automatic pass that closed something ran, and its result.
+    pub last_auto_run: Mutex<Option<(Instant, AutoRun)>>,
+    /// Ask the automatic optimizer to check right away (profile changed).
+    pub auto_kick: AtomicBool,
+    /// An elevated copy has taken over (dev builds keep this one running only
+    /// so the dev server stays up); this copy must do no more work.
+    pub handed_over: AtomicBool,
     /// (enabled, total) startup entries for the dashboard.
     startup_counts: Mutex<Option<(Instant, (usize, usize))>>,
     safety_cache: Mutex<Option<(Instant, Arc<SafetyManager>)>>,
@@ -64,6 +77,10 @@ impl AppState {
             scan_running: AtomicBool::new(false),
             detect_lock: Mutex::new(()),
             elevated: winutil::is_elevated(),
+            auto_closed: Mutex::new(HashMap::new()),
+            last_auto_run: Mutex::new(None),
+            auto_kick: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
             safety_cache: Mutex::new(None),
             paths,
         }

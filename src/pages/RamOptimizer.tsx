@@ -1,13 +1,14 @@
+import { listen } from "@tauri-apps/api/event";
 import { ArrowRight, Info, MemoryStick, RefreshCw, Shield, Sparkles } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { StackBar } from "../components/charts";
 import { useToast } from "../components/Toast";
 import { Badge, Banner, Button, Card, CardTitle, Checkbox, ConfirmDialog, EmptyState, PageHeader, Spinner } from "../components/ui";
 import { api, errorText } from "../lib/api";
 import { useApp } from "../lib/app-context";
-import { bytes, pct } from "../lib/format";
+import { bytes, pct, relative } from "../lib/format";
 import { useAsync } from "../lib/hooks";
-import type { OptimizationReport, Suggestion } from "../lib/types";
+import type { AutoRun, OptimizationReport, Suggestion } from "../lib/types";
 
 export function RamOptimizer() {
   const toast = useToast();
@@ -18,6 +19,15 @@ export function RamOptimizer() {
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<OptimizationReport | null>(null);
   const [includeWindowless, setIncludeWindowless] = useState(false);
+
+  // An automatic pass closed applications: show the new state.
+  useEffect(() => {
+    const un = listen<AutoRun>("auto-optimized", (e) => {
+      if (e.payload.closed.length > 0) toast("ok", "Memory freed automatically", `Closed ${e.payload.closed.join(", ")}`);
+      void reload();
+    });
+    return () => void un.then((f) => f());
+  }, [reload, toast]);
 
   const chosen = useMemo(() => (data?.suggestions ?? []).filter((s) => selected.has(s.key)), [data, selected]);
   const windowless = chosen.filter((s) => !s.hasWindow);
@@ -56,7 +66,7 @@ export function RamOptimizer() {
     <>
       <PageHeader
         title="RAM Optimizer"
-        subtitle="See what is using memory and close applications you don't need — safely and only with your approval."
+        subtitle="See what is using memory and close applications you don't need — by hand, or automatically with the Gaming, Performance or Custom profile."
         actions={
           <Button icon={<RefreshCw className="size-4" />} onClick={() => void reload()} loading={loading}>
             Analyze again
@@ -65,6 +75,31 @@ export function RamOptimizer() {
       />
 
       {error && <div className="mb-4"><Banner tone="danger" title="Analysis failed">{error}</Banner></div>}
+
+      {data && (
+        <div className="mb-4">
+          {data.auto.enabled ? (
+            <Banner
+              tone="ok"
+              title="Automatic optimization is on"
+              action={<Button size="sm" variant="ghost" onClick={() => navigate("profiles")}>Change</Button>}
+            >
+              When memory use reaches {data.auto.atPercent}% (now {pct(data.memory.percent)}), the largest open applications above {data.thresholdMb} MB are asked to close — just enough to get back under the limit. Games, launchers, anti-cheat, security software, excluded apps and the window you are using are never closed, and apps with unsaved work ask you first.
+              {data.auto.lastRun && (
+                <div className="mt-1.5 text-[12.5px]">
+                  Last run {relative(data.auto.lastRun.at)} at {pct(data.auto.lastRun.memoryPercentBefore)}:{" "}
+                  {data.auto.lastRun.closed.length > 0 ? `closed ${data.auto.lastRun.closed.join(", ")}` : "nothing closed"}
+                  {data.auto.lastRun.notClosed.length > 0 && ` · still open: ${data.auto.lastRun.notClosed.join(", ")}`}
+                </div>
+              )}
+            </Banner>
+          ) : (
+            <Banner tone="info" action={<Button size="sm" onClick={() => navigate("profiles")}>Optimization profiles</Button>}>
+              Automatic optimization is off in the {data.profile.charAt(0).toUpperCase() + data.profile.slice(1)} profile, so nothing is closed unless you choose it below. The Gaming and Performance profiles close applications automatically when memory runs low.
+            </Banner>
+          )}
+        </div>
+      )}
 
       <div className="mb-5 grid grid-cols-1 gap-5 lg:grid-cols-3">
         <Card className="lg:col-span-2">

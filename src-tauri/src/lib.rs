@@ -61,6 +61,9 @@ static OPENING: AtomicBool = AtomicBool::new(false);
 static VISIBILITY: AtomicU64 = AtomicU64::new(0);
 
 fn show_main(app: &tauri::AppHandle) {
+    if app.state::<Arc<AppState>>().handed_over.load(Ordering::SeqCst) {
+        return;
+    }
     let ticket = VISIBILITY.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -129,6 +132,20 @@ fn hide_to_tray(window: &tauri::Window) {
 /// optional GREEN-only automatic cleanup. Low-resource mode does none of this;
 /// everything then happens when the user asks for it.
 fn startup_tasks(app: tauri::AppHandle, st: Arc<AppState>) {
+    if st.elevated {
+        // Earlier versions registered a `Run` value, which Windows no longer
+        // starts now that the app requires administrator rights: move it to
+        // the sign-in task.
+        let st = st.clone();
+        std::thread::spawn(move || {
+            let legacy = startup_manager::self_status(&startup_manager::SelfStartupKeys::default());
+            if legacy.registered {
+                if let Err(e) = commands::apply_self_startup(&st, true, legacy.minimized) {
+                    tracing::warn!("could not move launch-at-startup to a scheduled task: {e}");
+                }
+            }
+        });
+    }
     let s = st.settings();
     if !s.auto_scan_on_launch || st.low_resource() {
         return;
@@ -151,6 +168,28 @@ fn startup_tasks(app: tauri::AppHandle, st: Arc<AppState>) {
                 .unwrap_or_default();
             let req = CleanRequest { scan_id: summary.scan_id, ids, approve_yellow: false };
             let _ = commands::run_cleanup(&app, &st, req);
+        }
+    });
+}
+
+/// Background loop for profiles with automatic optimization. Checking memory
+/// use is cheap; processes are only read once the profile's limit is reached.
+/// A profile change is checked at once.
+fn auto_optimizer(app: tauri::AppHandle, st: Arc<AppState>) {
+    std::thread::spawn(move || loop {
+        let interval = if st.low_resource() { 60 } else { 20 };
+        for _ in 0..interval {
+            if st.auto_kick.swap(false, Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if st.handed_over.load(Ordering::SeqCst) {
+            return;
+        }
+        let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commands::auto_optimize_pass(&app, &st)));
+        if pass.is_err() {
+            tracing::error!("automatic RAM optimization failed");
         }
     });
 }
@@ -210,6 +249,7 @@ pub fn run() {
                 show_main(app.handle());
             }
             startup_tasks(app.handle().clone(), start_state.clone());
+            auto_optimizer(app.handle().clone(), start_state.clone());
             Ok(())
         })
         .on_window_event(|window, event| {

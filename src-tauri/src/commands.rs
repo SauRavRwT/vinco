@@ -4,12 +4,13 @@
 //! explicit `confirmed: true` flag that the UI only sends after showing a
 //! confirmation dialog, and every action is written to the activity log.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::activity_logger::{LogCategory, LogEntry, LogResult};
 use crate::error::{AppError, AppResult};
@@ -19,7 +20,7 @@ use crate::junk_cleaner::{self, CleanOptions, CleanRequest, CleanupReport};
 use crate::junk_scanner::{self, Candidate, Safety, ScanOptions, ScanSummary, ScanTotals};
 use crate::optimization_engine::{all_profiles, ProfileConfig, ProfileInfo, ProfileKind};
 use crate::process_manager::{self, CloseOutcome, CloseRequest, CloseResult, ProcessInfo};
-use crate::ram_optimizer::{self, OptimizationReport, RamAnalysis};
+use crate::ram_optimizer::{self, AutoRun, OptimizationReport, RamAnalysis};
 use crate::registry_cleaner::{self, BackupInfo, RegCleanReport, RegCleanRequest, RegScan, RestoreReport, Roots};
 use crate::safety_manager::ProtectedPath;
 use crate::service_manager::ServiceInfo;
@@ -230,12 +231,98 @@ pub async fn get_ram_analysis(state: St<'_>) -> AppResult<RamAnalysis> {
         st.ensure_games_scanned();
         let safety = st.safety();
         let (kind, cfg) = st.profile();
-        let mut mon = st.monitor.lock().unwrap_or_else(|e| e.into_inner());
-        let procs = mon.processes(&safety, Duration::from_millis(1500));
-        let mem = mon.memory();
-        Ok(ram_optimizer::analyze(&procs, mem, kind, &cfg, winutil::foreground_pid()))
+        let mut analysis = {
+            let mut mon = st.monitor.lock().unwrap_or_else(|e| e.into_inner());
+            let procs = mon.processes(&safety, Duration::from_millis(1500));
+            let mem = mon.memory();
+            ram_optimizer::analyze(&procs, mem, kind, &cfg, winutil::foreground_pid())
+        };
+        analysis.auto.last_run = st.last_auto_run.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, r)| r.clone());
+        Ok(analysis)
     })
     .await
+}
+
+/// An application closed automatically is not closed automatically again for
+/// this long (reopening it means it is wanted).
+const AUTO_CLOSE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// After a pass that closed something, give Windows time to settle.
+const AUTO_PASS_SPACING: Duration = Duration::from_secs(3 * 60);
+
+/// One automatic optimization check, run by the background loop. Does nothing
+/// unless the active profile has automatic optimization on and memory use has
+/// reached its limit. Then the largest eligible *windowed* applications —
+/// never games, launchers, anti-cheat, security software, Windows, excluded
+/// apps or the app in the foreground — are asked to close (`WM_CLOSE`), just
+/// enough of them to get back under the limit. Nothing is ever ended forcefully,
+/// so an app with unsaved work asks the user and stays open.
+pub fn auto_optimize_pass(app: &AppHandle, st: &AppState) -> Option<AutoRun> {
+    let (kind, cfg) = st.profile();
+    if !cfg.auto_optimize || !cfg.suggest_process_closing {
+        return None;
+    }
+    let recent = st.last_auto_run.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(t, _)| t.elapsed() < AUTO_PASS_SPACING);
+    if recent == Some(true) {
+        return None;
+    }
+    // Cheap check first: reading every process is only worth it when needed.
+    let before = st.monitor.lock().unwrap_or_else(|e| e.into_inner()).memory();
+    if before.percent < cfg.auto_optimize_at_percent as f32 {
+        return None;
+    }
+    st.ensure_games_scanned();
+    let safety = st.safety();
+    let cooling: HashSet<String> = {
+        let mut closed = st.auto_closed.lock().unwrap_or_else(|e| e.into_inner());
+        closed.retain(|_, t| t.elapsed() < AUTO_CLOSE_COOLDOWN);
+        closed.keys().cloned().collect()
+    };
+    let (before, results, picked) = {
+        let mut mon = st.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        let procs = mon.processes(&safety, Duration::from_secs(2));
+        let analysis = ram_optimizer::analyze(&procs, mon.memory(), kind, &cfg, winutil::foreground_pid());
+        let picked = ram_optimizer::pick_auto_targets(&analysis, cfg.auto_optimize_at_percent, &cooling);
+        if picked.is_empty() {
+            return None;
+        }
+        let targets: Vec<CloseRequest> = picked.iter().flat_map(|s| s.targets.clone()).collect();
+        let svc = mon.service_map();
+        let results = process_manager::close_processes(&mut mon.sys, &targets, false, &safety, &svc);
+        mon.invalidate_processes();
+        (analysis.memory, results, picked)
+    };
+    {
+        let mut closed = st.auto_closed.lock().unwrap_or_else(|e| e.into_inner());
+        for s in &picked {
+            closed.insert(s.key.clone(), Instant::now());
+        }
+    }
+    log_close_results(st, &results, false, LogCategory::RamOptimization);
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = st.monitor.lock().unwrap_or_else(|e| e.into_inner()).memory();
+    let closed_pids: HashSet<u32> = results.iter().filter(|r| r.outcome == CloseOutcome::Closed).map(|r| r.pid).collect();
+    let (closed, not_closed): (Vec<_>, Vec<_>) = picked.iter().partition(|s| s.targets.iter().any(|t| closed_pids.contains(&t.pid)));
+    let run = AutoRun {
+        at: chrono::Local::now().to_rfc3339(),
+        memory_percent_before: before.percent,
+        closed: closed.iter().map(|s| s.name.clone()).collect(),
+        not_closed: not_closed.iter().map(|s| s.name.clone()).collect(),
+        available_change_bytes: after.available as i64 - before.available as i64,
+    };
+    st.logger.log(
+        LogCategory::RamOptimization,
+        "Automatic RAM optimization",
+        &format!("{} of {} application(s) closed", run.closed.len(), picked.len()),
+        if run.not_closed.is_empty() { LogResult::Success } else if !run.closed.is_empty() { LogResult::Partial } else { LogResult::Skipped },
+        Some(format!("{kind:?} profile · memory use {:.0}% (limit {}%) · available memory change: {:+} MB", before.percent, cfg.auto_optimize_at_percent, run.available_change_bytes / 1024 / 1024)),
+        None,
+    );
+    if !run.closed.is_empty() {
+        notify(app, st, "Memory freed", &format!("Closed {} to free memory", run.closed.join(", ")));
+    }
+    *st.last_auto_run.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), run.clone()));
+    let _ = app.emit("auto-optimized", &run);
+    Some(run)
 }
 
 /// `graceful` targets are only asked to close (WM_CLOSE) and are never ended
@@ -773,18 +860,35 @@ pub async fn set_startup_entry(state: St<'_>, id: String, enabled: bool) -> AppR
 
 #[tauri::command]
 pub async fn get_self_startup() -> AppResult<SelfStartupStatus> {
-    blocking(|| Ok(startup_manager::self_status(&SelfStartupKeys::default()))).await
+    blocking(|| Ok(startup_manager::self_startup_status())).await
 }
 
+/// Elevated, the app starts at sign-in through a scheduled task (Windows does
+/// not start programs that require administrator rights from `Run` keys);
+/// otherwise through the per-user `Run` value.
 pub fn apply_self_startup(st: &AppState, enabled: bool, minimized: bool) -> AppResult<SelfStartupStatus> {
     let keys = SelfStartupKeys::default();
     st.invalidate_startup();
     if enabled {
         let exe = std::env::current_exe()?;
-        startup_manager::register_self(&keys, &exe, minimized)?;
-        st.logger.ok(LogCategory::Startup, "Enabled launch on Windows startup", "vinco", Some(if minimized { "Starts minimized".into() } else { "Starts normally".into() }));
-    } else if startup_manager::unregister_self(&keys)? {
-        st.logger.ok(LogCategory::Startup, "Disabled launch on Windows startup", "vinco", None);
+        if st.elevated {
+            startup_manager::register_self_task(&exe, minimized)?;
+            // A `Run` value from an earlier version would be blocked at sign-in.
+            startup_manager::unregister_self(&keys)?;
+        } else {
+            startup_manager::register_self(&keys, &exe, minimized)?;
+        }
+        st.logger.ok(
+            LogCategory::Startup,
+            "Enabled launch on Windows startup",
+            "vinco",
+            Some(format!("{} · {}", if minimized { "Starts minimized" } else { "Starts normally" }, if st.elevated { "scheduled task, as administrator" } else { "Run key" })),
+        );
+    } else {
+        let task = if st.elevated { startup_manager::unregister_self_task()? } else { false };
+        if startup_manager::unregister_self(&keys)? || task {
+            st.logger.ok(LogCategory::Startup, "Disabled launch on Windows startup", "vinco", None);
+        }
     }
     {
         let mut s = st.settings.write().unwrap_or_else(|e| e.into_inner());
@@ -792,7 +896,7 @@ pub fn apply_self_startup(st: &AppState, enabled: bool, minimized: bool) -> AppR
         s.start_minimized = minimized;
         st.settings_store.save(&s)?;
     }
-    Ok(startup_manager::self_status(&keys))
+    Ok(startup_manager::self_startup_status())
 }
 
 #[tauri::command]
@@ -831,6 +935,7 @@ pub async fn set_profile(state: St<'_>, kind: ProfileKind) -> AppResult<Profiles
             st.settings_store.save(&s)?;
         }
         st.logger.ok(LogCategory::Profile, "Switched optimization profile", &format!("{kind:?}"), None);
+        st.auto_kick.store(true, Ordering::SeqCst);
         Ok(profiles_response(&st))
     })
     .await
@@ -846,6 +951,7 @@ pub async fn update_custom_profile(state: St<'_>, config: ProfileConfig) -> AppR
             st.settings_store.save(&s)?;
         }
         st.logger.ok(LogCategory::Profile, "Updated custom profile", "Custom", None);
+        st.auto_kick.store(true, Ordering::SeqCst);
         Ok(profiles_response(&st))
     })
     .await
@@ -871,7 +977,7 @@ pub async fn get_settings(state: St<'_>) -> AppResult<Settings> {
     let st = state.inner().clone();
     blocking(move || {
         // Reflect the real registry state of our own startup registration.
-        let status = startup_manager::self_status(&SelfStartupKeys::default());
+        let status = startup_manager::self_startup_status();
         let mut s = st.settings();
         s.launch_on_startup = status.registered;
         if status.registered {
@@ -957,8 +1063,24 @@ pub async fn restart_as_admin(app: AppHandle, state: St<'_>) -> AppResult<()> {
     if state.elevated {
         return Ok(());
     }
-    winutil::relaunch_elevated("--elevated").map_err(AppError::msg)?;
+    let child = winutil::relaunch_elevated("--elevated").map_err(AppError::msg)?;
     state.logger.info(LogCategory::System, "Restarted with administrator privileges", "vinco", None);
-    app.exit(0);
+    match child {
+        // `tauri dev` stops its dev server as soon as this process exits, and
+        // the elevated copy would then show "localhost refused to connect".
+        // Stay alive, out of sight and idle, until the elevated copy closes.
+        Some(child) if tauri::is_dev() => {
+            state.handed_over.store(true, Ordering::SeqCst);
+            for (_, w) in app.webview_windows() {
+                let _ = w.hide();
+            }
+            let _ = app.remove_tray_by_id("main-tray");
+            std::thread::spawn(move || {
+                child.wait();
+                app.exit(0);
+            });
+        }
+        _ => app.exit(0),
+    }
     Ok(())
 }

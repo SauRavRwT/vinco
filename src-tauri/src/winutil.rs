@@ -16,7 +16,8 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW, ShellExecuteW, FOF_ALLOWUNDO,
+    SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW, ShellExecuteExW, FOF_ALLOWUNDO,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHERB_NOCONFIRMATION,
     SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW, SHQUERYRBINFO,
 };
@@ -55,28 +56,44 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// A process started by [`relaunch_elevated`].
+pub struct ElevatedChild(isize);
+
+impl ElevatedChild {
+    /// Block until the process exits.
+    pub fn wait(&self) {
+        unsafe {
+            let _ = WaitForSingleObject(HANDLE(self.0 as *mut c_void), u32::MAX);
+        }
+    }
+}
+
+impl Drop for ElevatedChild {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.0 as *mut c_void));
+        }
+    }
+}
+
 /// Relaunch the current executable with the UAC "runas" verb. Returns an error
 /// if the user declines the prompt.
-pub fn relaunch_elevated(args: &str) -> Result<(), String> {
+pub fn relaunch_elevated(args: &str) -> Result<Option<ElevatedChild>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_w = wide(exe.as_os_str());
     let verb = wide_str("runas");
     let args_w = wide_str(args);
-    let r = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(exe_w.as_ptr()),
-            PCWSTR(args_w.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR(args_w.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
     };
-    if (r.0 as isize) > 32 {
-        Ok(())
-    } else {
-        Err("Elevation was cancelled or is not available".into())
-    }
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|_| "Elevation was cancelled or is not available".to_string())?;
+    Ok((!info.hProcess.is_invalid()).then(|| ElevatedChild(info.hProcess.0 as isize)))
 }
 
 /// Whether a drive ("C:") is a connected, readable fixed drive.

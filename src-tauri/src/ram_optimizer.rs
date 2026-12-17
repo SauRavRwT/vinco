@@ -3,9 +3,12 @@
 //! This module does **not** empty working sets, purge the standby list or use
 //! any "memory cleaning" trick. Windows already manages memory well and uses
 //! spare RAM as cache, which *helps* performance. The only way this module
-//! frees memory is by closing applications **you** choose, gracefully.
+//! frees memory is by closing applications, gracefully: the ones **you**
+//! choose, or — when the active profile has automatic optimization on and
+//! memory use reaches its limit — the largest eligible *windowed*
+//! applications, just enough of them to get back under the limit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -40,6 +43,26 @@ pub struct RamAnalysis {
     pub profile: ProfileKind,
     pub threshold_mb: u64,
     pub notes: Vec<String>,
+    pub auto: AutoStatus,
+}
+
+/// Automatic optimization as configured by the active profile, and its last run.
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoStatus {
+    pub enabled: bool,
+    pub at_percent: u8,
+    pub last_run: Option<AutoRun>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRun {
+    pub at: String,
+    pub memory_percent_before: f32,
+    pub closed: Vec<String>,
+    pub not_closed: Vec<String>,
+    pub available_change_bytes: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -56,7 +79,7 @@ pub fn notes() -> Vec<String> {
     vec![
         "Windows keeps recently used data in memory as cache. High \"used\" memory is normal and is not wasted.".into(),
         "This optimizer never empties working sets or the standby list — those tricks usually make Windows slower afterwards.".into(),
-        "Memory is freed only by closing applications you approve. Applications are asked to close normally so they can save your work.".into(),
+        "Memory is freed only by closing applications: the ones you choose, or — in a profile with automatic optimization — the largest ones you are not using once memory use reaches the profile's limit. Applications are asked to close normally so they can save your work.".into(),
     ]
 }
 
@@ -129,7 +152,31 @@ pub fn analyze(
         profile,
         threshold_mb: cfg.memory_threshold_mb,
         notes: notes(),
+        auto: AutoStatus { enabled: cfg.auto_optimize && cfg.suggest_process_closing, at_percent: cfg.auto_optimize_at_percent, last_run: None },
     }
+}
+
+/// Applications an automatic pass closes: the largest *windowed* suggestions
+/// (windowless apps can only be ended forcefully, which always needs the user),
+/// skipping any closed automatically a short while ago, until the memory they
+/// use would bring memory use back under `at_percent`.
+pub fn pick_auto_targets(analysis: &RamAnalysis, at_percent: u8, cooling_down: &HashSet<String>) -> Vec<Suggestion> {
+    let m = &analysis.memory;
+    if m.total == 0 || m.percent < at_percent as f32 {
+        return Vec::new();
+    }
+    // Aim a little below the limit so the next pass does not fire right away.
+    let goal_used = m.total as f64 * (at_percent.saturating_sub(5) as f64 / 100.0);
+    let mut needed = (m.used as f64 - goal_used).max(0.0) as u64;
+    let mut picked = Vec::new();
+    for s in analysis.suggestions.iter().filter(|s| s.has_window && !cooling_down.contains(&s.key)) {
+        if needed == 0 {
+            break;
+        }
+        needed = needed.saturating_sub(s.memory_bytes);
+        picked.push(s.clone());
+    }
+    picked
 }
 
 pub fn report(before: MemoryStats, after: MemoryStats, results: Vec<CloseResult>) -> OptimizationReport {
@@ -204,6 +251,41 @@ mod tests {
         assert!(analyze(&procs, MemoryStats::default(), ProfileKind::Custom, &cfg, None).suggestions.is_empty());
         let procs = vec![p(30, "fg.exe", 900, ProcessCategory::UserApplication, false, true)];
         assert!(analyze(&procs, MemoryStats::default(), ProfileKind::Custom, &cfg, Some(30)).suggestions.is_empty());
+    }
+
+    fn mem(percent: u64) -> MemoryStats {
+        let total = 16 * 1024 * 1024 * 1024u64;
+        let used = total / 100 * percent;
+        MemoryStats { total, used, available: total - used, percent: percent as f32 }
+    }
+
+    #[test]
+    fn auto_pass_closes_largest_windowed_apps_until_under_the_limit() {
+        let procs = vec![
+            p(1, "huge.exe", 2000, ProcessCategory::UserApplication, false, true),
+            p(2, "big.exe", 900, ProcessCategory::UserApplication, false, true),
+            p(3, "bg.exe", 3000, ProcessCategory::BackgroundApplication, false, false),
+            p(4, "mid.exe", 500, ProcessCategory::UserApplication, false, true),
+        ];
+        let mut cfg = ProfileConfig::custom_default();
+        cfg.include_background_apps = true;
+        let none = HashSet::new();
+
+        let below = analyze(&procs, mem(60), ProfileKind::Custom, &cfg, None);
+        assert!(pick_auto_targets(&below, 70, &none).is_empty(), "nothing happens below the limit");
+
+        // 16 GB at 72%: ~1.1 GB needed to get to 65% -> the 2 GB app is enough.
+        let a = analyze(&procs, mem(72), ProfileKind::Custom, &cfg, None);
+        let names: Vec<_> = pick_auto_targets(&a, 70, &none).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["huge.exe"], "windowless bg.exe is never picked automatically");
+
+        // 85%: 20% of 16 GB needed -> every windowed suggestion.
+        let a = analyze(&procs, mem(85), ProfileKind::Custom, &cfg, None);
+        assert_eq!(pick_auto_targets(&a, 70, &none).len(), 3);
+
+        let cooling: HashSet<String> = a.suggestions.iter().filter(|s| s.name == "huge.exe").map(|s| s.key.clone()).collect();
+        let names: Vec<_> = pick_auto_targets(&a, 70, &cooling).into_iter().map(|s| s.name).collect();
+        assert!(!names.contains(&"huge.exe".to_string()), "recently closed apps are left alone");
     }
 
     #[test]
