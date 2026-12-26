@@ -300,10 +300,14 @@ impl SafetyManager {
         self.check_norm_in(norm, None)
     }
 
-    /// `root` is treated as one more explicit location that lifts soft rules.
+    /// `root` is treated as one more explicit location that lifts soft rules. It
+    /// also lifts the rule for personal folders; only empty folders pass a root.
     fn check_norm_in(&self, norm: &str, root: Option<&str>) -> Option<ProtectedPath> {
         for rule in &self.paths {
             if !is_within(norm, &rule.norm) {
+                continue;
+            }
+            if root.is_some_and(|r| rule.kind == ProtectionKind::UserData && r.len() >= rule.norm.len() && is_within(norm, r)) {
                 continue;
             }
             if rule.kind.is_soft() {
@@ -441,8 +445,8 @@ impl SafetyManager {
 
     /// Reason why the folder `path` below `root` must stay even when it is empty.
     ///
-    /// Unlike files, empty folders may be removed directly below `AppData`, so
-    /// the soft rule covering `root` is lifted. Every more specific rule still
+    /// Unlike files, empty folders may be removed directly below `AppData` and in
+    /// personal folders, so the rule covering `root` is lifted. Every more specific rule still
     /// applies, also for a protected place *inside* the folder.
     pub fn empty_folder_block(&self, path: &Path, root: &Path) -> Option<String> {
         self.empty_folder_block_norm(&normalize(path), &normalize(root))

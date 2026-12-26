@@ -10,13 +10,14 @@
 //! * **RED** — protected, sensitive or in use; never deleted.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use crate::empty_folders;
+use crate::empty_folders::{self, EmptyFolder, Place};
 use crate::paths::{self, KnownDirs};
 use crate::safety_manager::{is_cloud_placeholder, is_reparse_point, is_system_file, ProtectionKind, SafetyManager};
 use crate::winutil;
@@ -466,8 +467,11 @@ pub fn scan_location(
 }
 
 const EMPTY_FOLDERS: &str = "empty_folders";
+const USER_EMPTY_FOLDERS: &str = "empty_folders_user";
+/// Locations scanned at the same time. More would mostly wait for the disk.
+const MAX_WORKERS: usize = 4;
 
-/// Empty folders as candidates of one group.
+/// Empty folders in temporary locations and AppData as candidates of one group.
 pub fn empty_folder_candidates(
     src: &empty_folders::Sources,
     safety: &SafetyManager,
@@ -476,18 +480,47 @@ pub fn empty_folder_candidates(
     out: &mut Vec<Candidate>,
     cancel: &AtomicBool,
 ) -> GroupSummary {
+    folder_group(
+        EMPTY_FOLDERS,
+        "Empty folders",
+        "Folders with no files inside. Removing them tidies up but does not free space.",
+        empty_folders::find(src, safety, elevated, cancel),
+        next_id,
+        out,
+    )
+}
+
+/// Empty folders in the user folder as candidates of one group.
+pub fn user_folder_candidates(
+    src: &empty_folders::Sources,
+    safety: &SafetyManager,
+    next_id: &mut u64,
+    out: &mut Vec<Candidate>,
+    cancel: &AtomicBool,
+) -> GroupSummary {
+    folder_group(
+        USER_EMPTY_FOLDERS,
+        "Empty folders in your user folder",
+        "In Documents, Desktop, Downloads and similar, unchanged for a week. Open the list to keep any you still want.",
+        empty_folders::find_in_user_folder(src, safety, cancel),
+        next_id,
+        out,
+    )
+}
+
+fn folder_group(key: &str, label: &str, note: &str, found: Vec<EmptyFolder>, next_id: &mut u64, out: &mut Vec<Candidate>) -> GroupSummary {
     let category = JunkCategory::EmptyFolders;
     let mut group = GroupSummary {
-        key: EMPTY_FOLDERS.into(),
-        label: category.label().into(),
+        key: key.into(),
+        label: label.into(),
         category: Some(category),
         category_label: category.label().into(),
-        root_display: category.label().into(),
+        root_display: label.into(),
         accessible: true,
-        note: Some("Folders with no files inside. Removing them tidies up but does not free space.".into()),
+        note: Some(note.into()),
         ..Default::default()
     };
-    for f in empty_folders::find(src, safety, elevated, cancel) {
+    for f in found {
         let days = age_days(Some(f.newest)).unwrap_or(0);
         let unchanged = if days == 1 { "1 day".to_string() } else { format!("{days} days") };
         let c = Candidate {
@@ -497,16 +530,16 @@ pub fn empty_folder_candidates(
             file_name: f.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             path: f.path,
             root: f.root,
-            location_key: EMPTY_FOLDERS.into(),
-            location_label: category.label().into(),
+            location_key: key.into(),
+            location_label: label.into(),
             category,
             size: 0,
             modified: unix(Some(f.newest)),
-            safety: if f.in_temp { Safety::Green } else { Safety::Yellow },
-            reason: if f.in_temp {
-                format!("Empty temporary folder, unchanged for {unchanged}")
-            } else {
-                format!("Empty, unchanged for {unchanged}; no installed program with this name was found")
+            safety: if f.place == Place::Temp { Safety::Green } else { Safety::Yellow },
+            reason: match f.place {
+                Place::Temp => format!("Empty temporary folder, unchanged for {unchanged}"),
+                Place::AppData => format!("Empty, unchanged for {unchanged}; no installed program with this name was found"),
+                Place::User => format!("Empty, unchanged for {unchanged} — keep it if you still plan to use it"),
             },
             excluded: false,
             requires_admin: f.requires_admin,
@@ -576,7 +609,20 @@ fn special_candidates(k: &KnownDirs, next_id: &mut u64, elevated: bool) -> Vec<(
     v
 }
 
-/// Run a full scan.
+/// What one scan job found.
+struct JobResult {
+    group: GroupSummary,
+    candidates: Vec<Candidate>,
+    error: Option<String>,
+}
+
+enum JobEvent {
+    Started(usize),
+    Finished(usize, JobResult),
+}
+
+/// Run a full scan. Locations are read in parallel; `progress` is only called
+/// from the calling thread.
 pub fn scan(
     scan_id: u64,
     safety: &SafetyManager,
@@ -593,44 +639,96 @@ pub fn scan(
     let mut errors = Vec::new();
     let mut next_id = 0u64;
 
-    let total = locations.len() + 1 + usize::from(opts.include_special);
-    for (i, loc) in locations.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        progress(ScanProgress { location: loc.label.clone(), index: i, total, found: candidates.len() });
-        let start_len = candidates.len();
-        let (accessible, err) = scan_location(loc, safety, &mut next_id, &mut candidates, cancel);
-        if let Some(e) = err {
-            errors.push(paths::redact(&e));
-        }
-        let mut g = GroupSummary {
-            key: loc.key.clone(),
-            label: loc.label.clone(),
-            category: Some(loc.category),
-            category_label: loc.category.label().into(),
-            root_display: paths::redact(&loc.root.to_string_lossy()),
-            requires_admin: loc.requires_admin,
-            accessible,
-            note: loc.note.clone(),
-            ..Default::default()
+    // The two searches for empty folders follow the locations.
+    let jobs = locations.len() + 2;
+    let total = jobs + usize::from(opts.include_special);
+    let sources = empty_folders::Sources::system(&k);
+    let label_of = |job: usize| match job.checked_sub(locations.len()) {
+        None => locations[job].label.clone(),
+        Some(0) => "Empty folders".to_string(),
+        Some(_) => "Empty folders in your user folder".to_string(),
+    };
+    let run = |job: usize| {
+        let mut found = Vec::new();
+        let mut ids = 0u64; // numbered again below
+        let mut error = None;
+        let group = match job.checked_sub(locations.len()) {
+            None => {
+                let loc = &locations[job];
+                let (accessible, err) = scan_location(loc, safety, &mut ids, &mut found, cancel);
+                error = err;
+                GroupSummary {
+                    key: loc.key.clone(),
+                    label: loc.label.clone(),
+                    category: Some(loc.category),
+                    category_label: loc.category.label().into(),
+                    root_display: paths::redact(&loc.root.to_string_lossy()),
+                    requires_admin: loc.requires_admin,
+                    accessible,
+                    note: loc.note.clone(),
+                    ..Default::default()
+                }
+            }
+            Some(0) => empty_folder_candidates(&sources, safety, elevated, &mut ids, &mut found, cancel),
+            Some(_) => user_folder_candidates(&sources, safety, &mut ids, &mut found, cancel),
         };
-        for c in &candidates[start_len..] {
-            add_to_group(&mut g, c);
+        JobResult { group, candidates: found, error }
+    };
+
+    let mut results: Vec<Option<JobResult>> = (0..jobs).map(|_| None).collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_WORKERS);
+    std::thread::scope(|s| {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..workers {
+            let (tx, next, run) = (tx.clone(), &next, &run);
+            s.spawn(move || {
+                while !cancel.load(Ordering::Relaxed) {
+                    let n = next.fetch_add(1, Ordering::Relaxed);
+                    if n >= jobs {
+                        break;
+                    }
+                    // Last job first: the user folder is usually the largest.
+                    let job = jobs - 1 - n;
+                    let _ = tx.send(JobEvent::Started(job));
+                    let _ = tx.send(JobEvent::Finished(job, run(job)));
+                }
+            });
         }
-        if g.count > 0 || !accessible {
-            groups.push(g);
+        drop(tx);
+        let (mut done, mut found) = (0, 0);
+        let mut location = String::new();
+        for event in rx {
+            match event {
+                JobEvent::Started(job) => location = label_of(job),
+                JobEvent::Finished(job, r) => {
+                    done += 1;
+                    found += r.candidates.len();
+                    results[job] = Some(r);
+                }
+            }
+            progress(ScanProgress { location: location.clone(), index: done, total, found });
         }
-    }
-    if !cancel.load(Ordering::Relaxed) {
-        progress(ScanProgress { location: "Empty folders".into(), index: locations.len(), total, found: candidates.len() });
-        let g = empty_folder_candidates(&empty_folders::Sources::system(&k), safety, elevated, &mut next_id, &mut candidates, cancel);
-        if g.count > 0 {
+    });
+
+    let mut truncated = false;
+    for r in results.into_iter().flatten() {
+        let mut g = GroupSummary { count: 0, bytes: 0, green: 0, yellow: 0, red: 0, green_bytes: 0, yellow_bytes: 0, ..r.group };
+        errors.extend(r.error.map(|e| paths::redact(&e)));
+        let room = MAX_CANDIDATES.saturating_sub(candidates.len());
+        truncated |= r.candidates.len() >= MAX_CANDIDATES || r.candidates.len() > room;
+        for mut c in r.candidates.into_iter().take(room) {
+            next_id += 1;
+            c.id = next_id;
+            add_to_group(&mut g, &c);
+            candidates.push(c);
+        }
+        if g.count > 0 || !g.accessible {
             groups.push(g);
         }
     }
     if opts.include_special && !cancel.load(Ordering::Relaxed) {
-        progress(ScanProgress { location: "Recycle Bin and Windows components".into(), index: locations.len() + 1, total, found: candidates.len() });
+        progress(ScanProgress { location: "Recycle Bin and Windows components".into(), index: jobs, total, found: candidates.len() });
         for (mut g, c) in special_candidates(&k, &mut next_id, elevated) {
             add_to_group(&mut g, &c);
             groups.push(g);
@@ -648,7 +746,7 @@ pub fn scan(
             groups,
             totals,
             errors,
-            truncated: candidates.len() >= MAX_CANDIDATES,
+            truncated,
             cancelled: cancel.load(Ordering::Relaxed),
             elevated,
             browser_caches_included: opts.include_browser_caches,

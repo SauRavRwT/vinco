@@ -317,10 +317,14 @@ pub fn clean(
         }
     }
     flush(&mut batch, &mut report, &mut touched_dirs);
-    for c in selected.iter().filter(|c| c.kind == CandidateKind::EmptyFolder) {
+    let folders: Vec<&Candidate> = selected.iter().copied().filter(|c| c.kind == CandidateKind::EmptyFolder).collect();
+    for (i, c) in folders.iter().enumerate() {
         if report.cancelled || cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
             break;
+        }
+        if i % 50 == 0 {
+            progress(CleanProgress { processed: total - folders.len() + i, total, deleted: report.deleted_count, bytes: report.deleted_bytes, current: c.location_label.clone() });
         }
         match check_approval(c, req, &opts).and_then(|_| empty_folders::remove(&c.path, &c.root, c.modified, safety)) {
             Ok(()) => {

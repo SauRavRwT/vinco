@@ -61,6 +61,7 @@ fn env() -> Env {
         temp_roots: vec![TempRoot { path: temp.clone(), requires_admin: false }],
         app_roots: vec![local.clone()],
         installed: vec!["Contoso Editor 4".into(), "Fabrikam Ltd".into()],
+        ..Default::default()
     };
     Env { _dir: dir, temp, local, game, safety, src }
 }
@@ -196,4 +197,95 @@ fn links_and_forged_entries_are_refused() {
     }
     run(&e, &s, true);
     assert!(game_dir.exists() && link.exists() && e.temp.exists());
+}
+
+/// A profile with a Documents folder, protected like the real one.
+fn user_env() -> (tempfile::TempDir, PathBuf, SafetyManager, Sources) {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("me");
+    let docs = profile.join("Documents");
+    fs::create_dir_all(&docs).unwrap();
+    let safety = SafetyManager::new(SafetyConfig {
+        protected_paths: vec![
+            (profile.clone(), ProtectionKind::ApplicationData, "profile".into()),
+            (docs.clone(), ProtectionKind::UserData, "Documents".into()),
+            (profile.join("Contacts"), ProtectionKind::UserData, "Personal files".into()),
+            (docs.join("Keep"), ProtectionKind::UserExcluded, "excluded by you".into()),
+            (profile.join(r"AppData\Local"), ProtectionKind::ApplicationData, "app data".into()),
+        ],
+        game_dirs: vec![GameDirRule { game_id: "g".into(), game_name: "Test".into(), dir: docs.join("TestGame").to_string_lossy().into(), protected: true }],
+        ..Default::default()
+    });
+    let src = Sources { user_roots: vec![docs], profile: Some(profile.clone()), installed: vec!["Contoso Editor 4".into()], ..Default::default() };
+    (dir, profile, safety, src)
+}
+
+fn user_scan(safety: &SafetyManager, src: &Sources) -> ScanResult {
+    let mut candidates = Vec::new();
+    let g = user_folder_candidates(src, safety, &mut 0, &mut candidates, &AtomicBool::new(false));
+    ScanResult { summary: ScanSummary { scan_id: 1, groups: vec![g], ..Default::default() }, candidates }
+}
+
+fn user_clean(s: &ScanResult, safety: &SafetyManager, approve_yellow: bool) -> CleanupReport {
+    let req = CleanRequest { scan_id: 1, ids: s.candidates.iter().map(|c| c.id).collect(), approve_yellow };
+    clean(s, &req, safety, CleanOptions { use_recycle_bin: true, elevated: false }, &AtomicBool::new(false), &|_| {})
+}
+
+#[test]
+fn user_folder_offers_only_ordinary_old_empty_folders() {
+    let (_dir, profile, safety, src) = user_env();
+    let docs = profile.join("Documents");
+    // Offered, always as optional.
+    folder(&docs, r"New folder\inner", 10);
+    folder(&docs, r"Trips\2019", 10);
+    fs::write(docs.join(r"Trips\list.txt"), b"x").unwrap();
+    folder(&profile, "Old stuff", 10);
+    // Too new, excluded, reserved, games, synced, hidden or owned by a program.
+    folder(&docs, "This week", 2);
+    folder(&docs, "Keep", 90);
+    folder(&docs, "Custom Office Templates", 90);
+    folder(&docs, "My Games", 90);
+    folder(&docs, "TestGame", 90);
+    folder(&docs, "Bethesda", 90);
+    folder(&docs, r"Dropbox\Shared", 90);
+    folder(&docs, r".config\x", 90);
+    folder(&profile, "Contacts", 90);
+    folder(&profile, "Contoso", 90);
+    folder(&profile, r"AppData\Local\Something", 90);
+    let hidden = folder(&docs, "Hidden", 90);
+    assert!(std::process::Command::new("attrib").arg("+h").arg(&hidden).status().unwrap().success());
+    // Projects and portable programs keep their empty folders, at any depth.
+    folder(&docs, r"repo\.git\refs\tags", 90);
+    folder(&docs, r"repo\out", 90);
+    folder(&docs, r"site\assets\img", 90);
+    fs::write(docs.join(r"site\package.json"), b"{}").unwrap();
+    folder(&docs, r"tool\plugins", 90);
+    fs::write(docs.join(r"tool\tool.exe"), b"").unwrap();
+
+    let s = user_scan(&safety, &src);
+    assert_eq!(names(&s, Safety::Yellow), ["2019", "New folder", "Old stuff"]);
+    assert_eq!(s.candidates.len(), 3, "nothing in the user folder is GREEN");
+}
+
+#[test]
+fn user_folder_removal_needs_approval_and_never_costs_a_file() {
+    let (_dir, profile, safety, src) = user_env();
+    let docs = profile.join("Documents");
+    let empty = folder(&docs, "New folder", 10);
+    let filled = folder(&docs, "Filled later", 10);
+    let s = user_scan(&safety, &src);
+    assert_eq!(s.candidates.len(), 2);
+
+    assert_eq!(user_clean(&s, &safety, false).deleted_count, 0);
+    assert!(empty.exists(), "never removed without approval");
+
+    fs::write(filled.join("thesis.txt"), b"data").unwrap();
+    age(&filled, 10);
+    let r = user_clean(&s, &safety, true);
+    assert_eq!((r.folders_removed, r.skipped_count), (1, 1), "{:?}", r.skipped);
+    assert!(!empty.exists() && docs.exists());
+    assert_eq!(fs::read(filled.join("thesis.txt")).unwrap(), b"data");
+
+    // Files in personal folders stay protected, whatever a candidate claims.
+    assert!(safety.validate_deletion(&filled.join("thesis.txt"), &docs).is_err());
 }

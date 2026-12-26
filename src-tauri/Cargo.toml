@@ -1,6 +1,6 @@
 [package]
 name = "vinco"
-version = "1.6.0"
+version = "1.6.1"
 description = "vinco & Game-Safe Cleaner for Windows 11"
 authors = ["vinco contributors"]
 license = "MIT"

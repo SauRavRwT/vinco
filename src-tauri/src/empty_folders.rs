@@ -1,17 +1,22 @@
 //! Empty folders.
 //!
 //! A folder counts as empty when its whole tree holds nothing but folders.
-//! Two places are searched:
+//! Three places are searched:
 //!
 //! * **temporary locations** — untouched for a day: GREEN;
 //! * **AppData** (only the folders directly below `Local`, `Local\Programs` and
 //!   `Roaming`) — untouched for a month and not named like any installed
-//!   program: YELLOW, because some programs expect their folder to exist.
+//!   program: YELLOW, because some programs expect their folder to exist;
+//! * **the user folder** (Documents, Desktop, Downloads, Pictures, Videos, Music
+//!   and other folders of the profile) — untouched for a week: YELLOW, because
+//!   only the user knows whether a folder is still wanted. Hidden folders,
+//!   programs, development projects and cloud-synced folders are left out.
 //!
 //! Anything that cannot be read, is a link or is protected counts as content.
 //! Removal uses `RemoveDirectory` only, which Windows refuses for a folder that
 //! holds anything, so a file created at the last moment is never lost.
 
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -20,16 +25,18 @@ use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use winreg::RegKey;
 
 use crate::known_lists as kl;
-use crate::paths::KnownDirs;
+use crate::paths::{self, KnownDirs};
 use crate::registry_cleaner::protected_name;
 use crate::safety_manager::{is_cloud_placeholder, is_reparse_point, is_system_file, SafetyManager};
 
 pub const TEMP_MIN_AGE: Duration = Duration::from_secs(24 * 3600);
 pub const APP_MIN_AGE: Duration = Duration::from_secs(30 * 86_400);
+pub const USER_MIN_AGE: Duration = Duration::from_secs(7 * 86_400);
 
 const MAX_DEPTH: usize = 32;
 const MAX_DIRS: usize = 2000;
 const SHARING_VIOLATION: i32 = 32;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 
 /// Folders in AppData that Windows or shared components create and expect.
 const RESERVED_APP_FOLDERS: &[&str] = &[
@@ -43,6 +50,28 @@ const RESERVED_APP_FOLDERS: &[&str] = &[
 
 /// Low-integrity temp folder that Windows creates once per user.
 const RESERVED_TEMP_FOLDERS: &[&str] = &["low"];
+
+/// Folders in the user folder that Windows and common programs create and expect.
+const RESERVED_USER_FOLDERS: &[&str] = &[
+    "appdata", "camera roll", "saved pictures", "screenshots", "screen recordings", "captures", "playlists", "sound recordings",
+    "custom office templates", "outlook files", "onenote notebooks", "powershell", "windowspowershell",
+    "fax", "scanned documents", "my data sources", "intelgraphicsprofiles", "microsoftedgebackups",
+    "node_modules", "scoop", "go", "miniconda3", "anaconda3", "miniforge3",
+];
+
+/// Cloud folders: removing a folder there also removes it on other devices.
+const SYNCED_FOLDER_PREFIXES: &[&str] =
+    &["onedrive", "dropbox", "google drive", "googledrive", "my drive", "icloud", "nextcloud", "owncloud", "syncthing", "megasync", "box sync", "pcloud", "proton drive"];
+const SYNCED_FOLDERS: &[&str] = &["box", "mega", "sync"];
+
+/// Entries that show that a folder is a program or a development project, where
+/// an empty folder may well have a purpose.
+const PROJECT_ENTRIES: &[&str] = &[
+    "package.json", "cargo.toml", "go.mod", "pyproject.toml", "setup.py", "requirements.txt", "pyvenv.cfg", "conda-meta",
+    "cmakelists.txt", "makefile", "dockerfile", "pom.xml", "build.gradle", "build.gradle.kts", "composer.json", "gemfile",
+    "pubspec.yaml", "node_modules",
+];
+const PROJECT_EXTENSIONS: &[&str] = &["exe", "dll", "sln", "slnx", "csproj", "vcxproj", "uproject"];
 
 /// Words that say nothing about which program a folder belongs to.
 const GENERIC_WORDS: &[&str] = &[
@@ -63,6 +92,10 @@ pub struct TempRoot {
 pub struct Sources {
     pub temp_roots: Vec<TempRoot>,
     pub app_roots: Vec<PathBuf>,
+    /// Personal folders such as Documents.
+    pub user_roots: Vec<PathBuf>,
+    /// The profile folder; searched for folders outside the personal ones.
+    pub profile: Option<PathBuf>,
     /// Names of installed programs. When empty, AppData is not searched: without
     /// them nothing can be said about who owns a folder.
     pub installed: Vec<String>,
@@ -78,9 +111,60 @@ impl Sources {
         Sources {
             temp_roots,
             app_roots: vec![k.local_app_data.clone(), k.local_app_data.join("Programs"), k.roaming_app_data.clone()],
+            user_roots: user_roots(k),
+            profile: Some(k.user_profile.clone()),
             installed: installed_names(k),
         }
     }
+}
+
+/// The personal folders, wherever the user moved them. Synced folders are left
+/// out, and so is a location that is a whole drive or holds the profile or Windows.
+fn user_roots(k: &KnownDirs) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in [&k.documents, &k.desktop, &k.downloads, &k.pictures, &k.videos, &k.music].into_iter().flatten() {
+        let norm = paths::normalize(dir);
+        let too_broad = dir.parent().is_none()
+            || [&k.user_profile, &k.windows, &k.program_files, &k.program_files_x86, &k.program_data]
+                .iter()
+                .any(|p| paths::is_within(&paths::normalize(p), &norm));
+        if !too_broad && !norm.split('\\').any(is_synced) && !out.iter().any(|o| paths::normalize(o) == norm) {
+            out.push(dir.clone());
+        }
+    }
+    out
+}
+
+/// `name` must be lower-case.
+fn is_synced(name: &str) -> bool {
+    SYNCED_FOLDERS.contains(&name) || SYNCED_FOLDER_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Folders of the user folder that are not looked into.
+fn skip_user_folder(dir: &Path, meta: &std::fs::Metadata) -> bool {
+    let name = name_of(dir).to_lowercase();
+    name.starts_with('.')
+        || meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+        || RESERVED_USER_FOLDERS.contains(&name.as_str())
+        || is_synced(&name)
+        || protected_name(&name)
+}
+
+/// Whether an entry shows that its folder is a program or a project.
+fn marks_project(entry: &std::fs::DirEntry) -> bool {
+    let name = entry.file_name().to_string_lossy().to_lowercase();
+    // ".git", ".vscode", ".venv", ".editorconfig", …
+    name.starts_with('.')
+        || PROJECT_ENTRIES.contains(&name.as_str())
+        || Path::new(&name).extension().and_then(|e| e.to_str()).is_some_and(|e| PROJECT_EXTENSIONS.contains(&e))
+}
+
+/// Where an empty folder was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Temp,
+    AppData,
+    User,
 }
 
 #[derive(Clone, Debug)]
@@ -89,7 +173,7 @@ pub struct EmptyFolder {
     pub root: PathBuf,
     /// Newest modification time of the folder and the folders inside it.
     pub newest: SystemTime,
-    pub in_temp: bool,
+    pub place: Place,
     pub requires_admin: bool,
 }
 
@@ -164,22 +248,31 @@ fn plain_dir(meta: &std::fs::Metadata) -> bool {
 }
 
 /// Returns the tree below `dir` when it is empty. Otherwise `None`; the largest
-/// empty trees inside it are then added to `found`, when wanted.
-fn visit(dir: &Path, root: &Path, depth: usize, safety: &SafetyManager, cancel: &AtomicBool, found: &mut Option<&mut Vec<EmptyTree>>) -> Option<EmptyTree> {
+/// empty trees inside it are then added to `found`, when wanted. `user` applies
+/// the stricter rules for the user folder.
+fn visit(dir: &Path, root: &Path, depth: usize, user: bool, safety: &SafetyManager, cancel: &AtomicBool, found: &mut Option<&mut Vec<EmptyTree>>) -> Option<EmptyTree> {
     if cancel.load(Ordering::Relaxed) || depth > MAX_DEPTH {
         return None;
     }
     let meta = std::fs::symlink_metadata(dir).ok()?;
     // Checked for the contents of a root only; the root itself is never offered.
-    if !plain_dir(&meta) || (depth > 0 && safety.empty_folder_block(dir, root).is_some()) {
+    if !plain_dir(&meta) || (user && depth > 0 && skip_user_folder(dir, &meta)) || (depth > 0 && safety.empty_folder_block(dir, root).is_some()) {
         return None;
     }
     let mut newest = meta.modified().ok()?;
     let mut inner: Vec<EmptyTree> = Vec::new();
     let mut empty = true;
-    for entry in std::fs::read_dir(dir).ok()? {
+    let mut entries: Box<dyn Iterator<Item = std::io::Result<std::fs::DirEntry>>> = Box::new(std::fs::read_dir(dir).ok()?);
+    if user && depth > 0 {
+        let all: Vec<_> = entries.collect();
+        if all.iter().flatten().any(marks_project) {
+            return None;
+        }
+        entries = Box::new(all.into_iter());
+    }
+    for entry in entries {
         let child = match entry {
-            Ok(e) if e.file_type().is_ok_and(|t| t.is_dir()) => visit(&e.path(), root, depth + 1, safety, cancel, found),
+            Ok(e) if e.file_type().is_ok_and(|t| t.is_dir()) => visit(&e.path(), root, depth + 1, user, safety, cancel, found),
             _ => None,
         };
         match child {
@@ -208,7 +301,7 @@ fn visit(dir: &Path, root: &Path, depth: usize, safety: &SafetyManager, cancel: 
 
 /// The empty tree at `path`, or `None` when it holds anything or is protected.
 pub fn inspect(path: &Path, root: &Path, safety: &SafetyManager) -> Option<EmptyTree> {
-    visit(path, root, 1, safety, &AtomicBool::new(false), &mut None)
+    visit(path, root, 1, false, safety, &AtomicBool::new(false), &mut None)
 }
 
 fn untouched_for(t: SystemTime, min: Duration) -> bool {
@@ -219,7 +312,7 @@ fn name_of(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
-/// Find empty folders. Reads only.
+/// Find empty folders in temporary locations and AppData. Reads only.
 pub fn find(src: &Sources, safety: &SafetyManager, elevated: bool, cancel: &AtomicBool) -> Vec<EmptyFolder> {
     let mut out: Vec<EmptyFolder> = Vec::new();
     for r in &src.temp_roots {
@@ -227,13 +320,13 @@ pub fn find(src: &Sources, safety: &SafetyManager, elevated: bool, cancel: &Atom
             continue;
         }
         let mut trees = Vec::new();
-        visit(&r.path, &r.path, 0, safety, cancel, &mut Some(&mut trees));
+        visit(&r.path, &r.path, 0, false, safety, cancel, &mut Some(&mut trees));
         for t in trees {
             let Some(path) = t.dirs.last().cloned() else { continue };
             if kl::contains(RESERVED_TEMP_FOLDERS, &name_of(&path).to_lowercase()) || !untouched_for(t.newest, TEMP_MIN_AGE) {
                 continue;
             }
-            out.push(EmptyFolder { path, root: r.path.clone(), newest: t.newest, in_temp: true, requires_admin: r.requires_admin });
+            out.push(EmptyFolder { path, root: r.path.clone(), newest: t.newest, place: Place::Temp, requires_admin: r.requires_admin });
         }
     }
     if src.installed.is_empty() {
@@ -251,8 +344,31 @@ pub fn find(src: &Sources, safety: &SafetyManager, elevated: bool, cancel: &Atom
             }
             let Some(t) = inspect(&e.path(), root, safety) else { continue };
             if untouched_for(t.newest, APP_MIN_AGE) && !may_be_installed(&name, &src.installed) {
-                out.push(EmptyFolder { path: e.path(), root: root.clone(), newest: t.newest, in_temp: false, requires_admin: false });
+                out.push(EmptyFolder { path: e.path(), root: root.clone(), newest: t.newest, place: Place::AppData, requires_admin: false });
             }
+        }
+    }
+    out
+}
+
+/// Find empty folders in the user folder. Reads only.
+pub fn find_in_user_folder(src: &Sources, safety: &SafetyManager, cancel: &AtomicBool) -> Vec<EmptyFolder> {
+    let mut out = Vec::new();
+    // Without a list of programs nothing can be said about folders directly in the profile.
+    let profile = src.profile.as_ref().filter(|_| !src.installed.is_empty());
+    for (root, is_profile) in src.user_roots.iter().map(|r| (r, false)).chain(profile.map(|p| (p, true))) {
+        let mut trees = Vec::new();
+        visit(root, root, 0, true, safety, cancel, &mut Some(&mut trees));
+        for t in trees {
+            let Some(path) = t.dirs.last().cloned() else { continue };
+            if !untouched_for(t.newest, USER_MIN_AGE) {
+                continue;
+            }
+            let top = path.strip_prefix(root).ok().and_then(|p| p.components().next()).map(|c| c.as_os_str().to_string_lossy().to_string());
+            if is_profile && top.is_none_or(|n| may_be_installed(&n, &src.installed)) {
+                continue;
+            }
+            out.push(EmptyFolder { path, root: root.clone(), newest: t.newest, place: Place::User, requires_admin: false });
         }
     }
     out

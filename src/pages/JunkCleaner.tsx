@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { ChevronRight, Lock, Search, ShieldCheck, Sparkles, Square, Trash2 } from "lucide-react";
+import { ChevronRight, FolderX, Lock, Search, ShieldCheck, Sparkles, Square, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { StackBar } from "../components/charts";
 import { useToast } from "../components/Toast";
@@ -9,7 +9,9 @@ import { useApp } from "../lib/app-context";
 import { bytes, dateTime, num, plural, unixDate } from "../lib/format";
 import type { Candidate, CandidateRef, CleanProgress, CleanupReport, GroupSummary, Safety, ScanProgress, ScanSummary } from "../lib/types";
 
-const EMPTY_FOLDERS = "empty_folders";
+/** Groups that hold empty folders: temporary/AppData ones and those in the user folder. */
+const FOLDER_GROUPS = ["empty_folders", "empty_folders_user"];
+const isFolderGroup = (key: string) => FOLDER_GROUPS.includes(key);
 type Sel = Map<number, CandidateRef>;
 const PAGE = 100;
 
@@ -75,12 +77,31 @@ export function JunkCleaner() {
   };
 
   const selected = [...sel.values()];
-  const selFolders = selected.filter((r) => r.locationKey === EMPTY_FOLDERS).length;
+  const selFolders = selected.filter((r) => isFolderGroup(r.locationKey)).length;
   const onlyFolders = selFolders > 0 && selFolders === selected.length;
   const selBytes = selected.reduce((a, r) => a + r.size, 0);
   const selYellow = selected.filter((r) => r.safety === "yellow").length;
   const adminGroups = new Set((summary?.groups ?? []).filter((g) => g.requiresAdmin && !summary?.elevated).map((g) => g.key));
   const selNeedsAdmin = selected.filter((r) => adminGroups.has(r.locationKey)).length;
+
+  const selectedPerGroup = useMemo(() => {
+    const n = new Map<string, number>();
+    for (const r of sel.values()) n.set(r.locationKey, (n.get(r.locationKey) ?? 0) + 1);
+    return n;
+  }, [sel]);
+  const folderCount = (summary?.groups ?? []).filter((g) => isFolderGroup(g.key)).reduce((a, g) => a + g.green + g.yellow, 0);
+
+  /** One-click cleanup: replaces the selection and goes straight to the confirmation. */
+  const review = async (load: () => Promise<CandidateRef[]>) => {
+    try {
+      const refs = await load();
+      if (!refs.length) return;
+      setSel(new Map(refs.map((r) => [r.id, r])));
+      setConfirm(true);
+    } catch (e) {
+      toast("error", "Could not load the items", errorText(e));
+    }
+  };
 
   const clean = async () => {
     if (!summary) return;
@@ -106,7 +127,7 @@ export function JunkCleaner() {
     <>
       <PageHeader
         title="Junk Cleaner"
-        subtitle="Finds temporary files and empty folders that Windows and apps leave behind. Game folders, saves, personal files and anything in use are never touched."
+        subtitle="Finds temporary files and empty folders that Windows and apps leave behind. Game folders, saves, your own files and anything in use are never touched."
         actions={
           scanning || cleaning ? (
             <Button icon={<Square className="size-4" />} onClick={() => void api.cancel()}>
@@ -161,7 +182,19 @@ export function JunkCleaner() {
 
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-2">
-              <Button icon={<ShieldCheck className="size-4" />} onClick={async () => addRefs(await api.candidateIds("green"))}>Select all safe items</Button>
+              <Button variant="primary" icon={<Sparkles className="size-4" />} disabled={scanning || cleaning || !t!.green} onClick={() => void review(() => api.candidateIds("green"))}>
+                Clean safe items
+              </Button>
+              {folderCount > 0 && (
+                <Button
+                  icon={<FolderX className="size-4" />}
+                  disabled={scanning || cleaning}
+                  onClick={() => void review(async () => (await Promise.all(FOLDER_GROUPS.map((k) => api.candidateIds(undefined, k)))).flat())}
+                >
+                  Remove {plural(folderCount, "empty folder")}
+                </Button>
+              )}
+              <Button variant="ghost" icon={<ShieldCheck className="size-4" />} onClick={async () => addRefs(await api.candidateIds("green"))}>Select all safe items</Button>
               <Button variant="ghost" onClick={() => setSel(new Map())} disabled={sel.size === 0}>Clear selection</Button>
             </div>
             <StackBar
@@ -183,6 +216,8 @@ export function JunkCleaner() {
                     g={g}
                     elevated={summary.elevated}
                     sel={sel}
+                    selectedHere={selectedPerGroup.get(g.key) ?? 0}
+                    version={summary}
                     expanded={expanded === g.key}
                     onToggleExpand={() => setExpanded((x) => (x === g.key ? null : g.key))}
                     onSelectGroup={async (on) => (on ? addRefs(await api.candidateIds(undefined, g.key)) : removeWhere((r) => r.locationKey === g.key))}
@@ -274,6 +309,8 @@ function GroupRow({
   g,
   elevated,
   sel,
+  selectedHere,
+  version,
   expanded,
   onToggleExpand,
   onSelectGroup,
@@ -282,13 +319,14 @@ function GroupRow({
   g: GroupSummary;
   elevated: boolean;
   sel: Sel;
+  selectedHere: number;
+  version: ScanSummary;
   expanded: boolean;
   onToggleExpand: () => void;
   onSelectGroup: (on: boolean) => void;
   onItem: (c: Candidate, on: boolean) => void;
 }) {
   const selectable = g.green + g.yellow;
-  const selectedHere = useMemo(() => [...sel.values()].filter((r) => r.locationKey === g.key).length, [sel, g.key]);
   const needsAdmin = g.requiresAdmin && !elevated;
   return (
     <li>
@@ -311,20 +349,23 @@ function GroupRow({
           {g.yellow > 0 && <Badge tone="warn">{num(g.yellow)}</Badge>}
           {g.red > 0 && <Badge tone="danger">{num(g.red)}</Badge>}
         </div>
-        <div className="tabular w-24 shrink-0 text-right font-medium">{g.key === EMPTY_FOLDERS ? "—" : bytes(g.bytes)}</div>
+        <div className="tabular w-24 shrink-0 text-right font-medium">{isFolderGroup(g.key) ? "—" : bytes(g.bytes)}</div>
       </div>
-      <Collapse open={expanded}><GroupItems groupKey={g.key} sel={sel} onItem={onItem} /></Collapse>
+      <Collapse open={expanded}><GroupItems groupKey={g.key} version={version} sel={sel} onItem={onItem} /></Collapse>
     </li>
   );
 }
 
-function GroupItems({ groupKey, sel, onItem }: { groupKey: string; sel: Sel; onItem: (c: Candidate, on: boolean) => void }) {
+function GroupItems({ groupKey, version, sel, onItem }: { groupKey: string; version: ScanSummary; sel: Sel; onItem: (c: Candidate, on: boolean) => void }) {
   const [items, setItems] = useState<Candidate[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState("");
   const [safety, setSafety] = useState<Safety | "all">("all");
   const [loading, setLoading] = useState(true);
+
+  // A new summary arrives after every scan and cleanup; the list then starts over.
+  useEffect(() => setOffset(0), [version]);
 
   useEffect(() => {
     setLoading(true);
@@ -335,7 +376,7 @@ function GroupItems({ groupKey, sel, onItem }: { groupKey: string; sel: Sel; onI
         .finally(() => setLoading(false));
     }, 150);
     return () => window.clearTimeout(h);
-  }, [groupKey, offset, search, safety]);
+  }, [groupKey, version, offset, search, safety]);
 
   return (
     <div className="border-t border-line bg-surface-2 px-5 py-3">
